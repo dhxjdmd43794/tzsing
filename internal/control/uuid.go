@@ -13,6 +13,7 @@ import (
 // UUIDCandidate never edits a file or starts a process. The controller validates
 // its candidate and binds it to a short-lived, single-use application plan.
 type UUIDNodeRequest struct {
+	IPv6          *bool  `json:"ipv6,omitempty"`
 	AuthName      string `json:"auth_name,omitempty"`
 	Inbound       string `json:"inbound"`
 	Name          string `json:"name"`

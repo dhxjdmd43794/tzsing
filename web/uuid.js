@@ -48,11 +48,13 @@ const UUIDEditor=(()=>{
    const server=add(basic,'server','所属服务器','select');server.add(new Option(c.server_id,c.server_id));
    const inbound=add(basic,'inbound','现有 VLESS REALITY 入站','select');for(const i of c.inbounds)inbound.add(new Option(i.tag+' · '+i.users+' 个 UUID',i.tag));inbound.required=true;
    const listener=UI.make('p','muted');basic.append(listener);
+   const ipv6=add(basic,'ipv6','兼容 IPv6 入站（同时提供 IPv6 节点链接）','checkbox');ipv6.checked=true;ipv6.defaultChecked=true;
+   basic.append(UI.make('p','muted','共用现有双栈入口、UUID 和出站。取消勾选仅关闭此节点的 IPv6 链接提供，不限制共享入口的连接来源。'));
    const authName=add(basic,'auth_name','NAME（可选，认证用户名称；与显示名称独立）');authName.maxLength=128;
    basic.append(UI.make('p','muted','NAME 保存在现有用户身份 name 中，用于认证路由与计量；不更改共享入站 TAG。留空自动生成。'));
    const uuid=add(basic,'uuid','UUID（留空由 Go 安全生成）');uuid.autocomplete='off';uuid.spellcheck=false;uuid.maxLength=36;uuid.pattern='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
    const sni=add(basic,'sni','共享客户端 SNI（只读）','text','',true),handshake=add(basic,'handshake','共享服务端 REALITY 握手目标（只读）','text','',true);
-   const describe=()=>{const i=c.inbounds.find(i=>i.tag===inbound.value);sni.value=i?.sni||'未配置';handshake.value=i?.handshake_server||'未配置';listener.textContent=i?'复用现有监听 '+i.port+'；外部 443 映射沿用现有部署，不创建端口。':'没有受支持的 REALITY 入站'};inbound.onchange=describe;describe();
+   const describe=()=>{const i=c.inbounds.find(i=>i.tag===inbound.value);ipv6.disabled=!i?.ipv6_ready;if(ipv6.disabled)ipv6.checked=false;sni.value=i?.sni||'未配置';handshake.value=i?.handshake_server||'未配置';listener.textContent=i?'复用现有监听 '+i.port+'；外部 443 映射沿用现有部署，不创建端口。':'没有受支持的 REALITY 入站'};inbound.onchange=describe;describe();
    basic.append(UI.make('p','muted','SNI 与 handshake 均属共享入站配置，不能逐 UUID 修改。'));
    const routing=group('出站路由'),mode=UI.make('div','source-tabs');mode.setAttribute('role','group');mode.setAttribute('aria-label','出站方式');routing.append(mode);let selected='original';
    const outbound=add(routing,'outbound','实际出站 Tag（候选）','select'),buttons=[];
@@ -68,11 +70,11 @@ const UUIDEditor=(()=>{
     e.preventDefault();if(preview.disabled||!f.reportValidity())return;preview.disabled=true;
     const routeLabel=outbound.selectedOptions[0]?.textContent||'未选择',nodeName=name.value.trim(),controls=[...f.querySelectorAll('input,select,button')].filter(x=>x!==preview).map(x=>[x,x.disabled]);controls.forEach(([x])=>x.disabled=true);
     try{
-     const request={server:server.value,node:{inbound:inbound.value,name:nodeName,auth_name:authName.value.trim(),uuid:uuid.value.trim(),outbound:outbound.value,enabled:enabled.checked,...limits.read()}};
+     const request={server:server.value,node:{inbound:inbound.value,ipv6:ipv6.checked,name:nodeName,auth_name:authName.value.trim(),uuid:uuid.value.trim(),outbound:outbound.value,enabled:enabled.checked,...limits.read()}};
      let summary=await bounded('admin/node-preview','POST',request),result;
      if(rev!==revision||me?.role!=='admin')return;
      if(!summary.writable)throw Error(summary.reason||c.reason||'生产写入未启用');
-     const description='名称：'+nodeName+'\n入站：'+inbound.value+' · '+routeLabel+'\n共享 443、REALITY 密钥和握手配置保持现有值。\n将重启整个 sing-box，所有共享连接可能中断；失败自动回滚。\n'+summary.reason;
+     const description='名称：'+nodeName+'\n入站：'+inbound.value+' · '+routeLabel+'\nIPv6 入站链接：'+(ipv6.checked?'提供':'不提供')+'\n共享 443、REALITY 密钥和握手配置保持现有值。\n将重启整个 sing-box，所有共享连接可能中断；失败自动回滚。\n'+summary.reason;
      if(!await UI.confirm('确认添加 UUID 节点',description,'确认应用',{onConfirm:async()=>{
       if(!summary)summary=await bounded('admin/node-preview','POST',request);
       if(!summary.writable)throw Error(summary.reason||'生产写入未启用');

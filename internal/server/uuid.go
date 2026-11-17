@@ -101,7 +101,7 @@ func (a *App) uuidAdmin(w http.ResponseWriter, r *http.Request, u store.User, pa
 				fail(w, 429)
 				return
 			}
-			a.controlNonces[auth.Digest(token)] = controlNonce{Session: auth.Digest(cookie.Value), User: u.ID, IdentityTag: model.IdentityName(v.Node.Inbound, identity), Node: strings.TrimSpace(v.Node.Name), Plan: plan, Action: "create", Expires: time.Now().Add(2 * time.Minute)}
+			a.controlNonces[auth.Digest(token)] = controlNonce{Session: auth.Digest(cookie.Value), User: u.ID, IPv6: v.Node.IPv6, IdentityTag: model.IdentityName(v.Node.Inbound, identity), Node: strings.TrimSpace(v.Node.Name), Plan: plan, Action: "create", Expires: time.Now().Add(2 * time.Minute)}
 			a.mu.Unlock()
 			out["nonce"] = token
 		}
@@ -151,6 +151,16 @@ func (a *App) uuidAdmin(w http.ResponseWriter, r *http.Request, u store.User, pa
 	if _, e = tx.Exec("INSERT INTO nodes(id,server,tag,name) VALUES(?,?,?,?) ON CONFLICT(server,tag) DO UPDATE SET name=CASE WHEN nodes.name='' THEN excluded.name ELSE nodes.name END", auth.Random(), a.ControlServer, n.IdentityTag, n.Node); e != nil {
 		fail(w, 500)
 		return
+	}
+	if n.IPv6 != nil {
+		value := 0
+		if *n.IPv6 {
+			value = 1
+		}
+		if _, e = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "ipv6:"+a.ControlServer+":"+n.IdentityTag, value); e != nil {
+			fail(w, 500)
+			return
+		}
 	}
 	if e = tx.Commit(); e != nil {
 		fail(w, 500)

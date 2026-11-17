@@ -9,6 +9,7 @@ import (
 )
 
 type controlNonce struct {
+	IPv6        *bool
 	IdentityTag string
 	Session     string
 	User        int64

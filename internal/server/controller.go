@@ -75,6 +75,7 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		return
 	}
 	var v struct {
+		Family      string `json:"family,omitempty"`
 		EditVersion string `json:"edit_version"`
 		Node        string `json:"node_id"`
 		Outbound    string `json:"outbound"`
@@ -172,6 +173,7 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 				out["outbounds"] = []any{}
 			}
 			out["delete"] = fresh.Role == "admin" && actions["change"] && out["delete"] == true
+			out["ipv6_share"] = out["ipv6_share"] == true && a.ipv6SharingEnabled(server, tag, authID)
 			out["actions"] = actions
 			out["nonce"] = issue("", "")
 			out["apply"] = out["apply"] == true && actions["change"]
@@ -262,6 +264,17 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 			fail(w, 409)
 			return
 		}
+		if v.Family != "" && v.Family != "ipv6" {
+			fail(w, 422)
+			return
+		}
+		if v.Family == "ipv6" {
+			if !a.ipv6SharingEnabled(server, tag, authID) {
+				fail(w, 403)
+				return
+			}
+			payload["family"] = v.Family
+		}
 		payload["profile"] = v.Profile
 		payload["label"] = "节点"
 	}
@@ -328,4 +341,12 @@ func (a *App) nameOutboundChoices(value any) {
 			}
 		}
 	}
+}
+
+func (a *App) ipv6SharingEnabled(server, tag, authID string) bool {
+	identity := "inbound:" + tag
+	if authID != "" {
+		identity = model.IdentityName(tag, authID)
+	}
+	return a.DB.Setting("ipv6:"+server+":"+identity, 1) == 1
 }

@@ -7,16 +7,16 @@ const NodeControl=(()=>{
  function invalidate(){menu?.force();editor?.force();menu=null;editor=null;key=null}
  function reconcile(){if(key&&!rows.has(key))invalidate()}
  async function gate(id){return api('control/status?'+new URLSearchParams({node_id:id}))}
- async function share(id,action,trigger){
+ async function share(id,action,trigger,family=''){
   const r=rows.get(id);if(!r)return;
   const body=node('form','control-body'),notice=node('p','notice',r.t.accounting==='unavailable'?'仅读取当前身份的连接凭据；共享原有监听器，不代表独立流量或出站已验证。':'仅在本次操作中读取连接凭据；请勿转发。'),label=node('label','',r.t.accounting==='unavailable'?'当前认证身份资料':'选择入站认证资料'),select=node('select'),confirm=node('button','primary',action==='view'?'查看节点链接':'复制并'+(action==='copy'?'使用':'从客户端剪贴板导入')),status=node('p','muted');label.append(select);body.append(notice,label,confirm,status);confirm.disabled=true;
-  let live=true,busy=false,secret='',shareGate=null;const m=UI.modal(action==='copy'?'复制节点链接':action==='view'?'查看节点链接':action==='import_shadowrocket'?'导入 Shadowrocket':'导入 v2rayN',body,{trigger,onClose:()=>{live=false;secret='';body.replaceChildren();if(editor===m)editor=null}});editor=m;
-  try{const g=await gate(id);if(!live)return;if(!g.share||!g.actions?.[action])throw Error(g.reason||'此入站不支持该操作');shareGate=g;for(const p of g.profiles||[])select.add(new Option(p.label,p.id));confirm.disabled=!select.options.length;
+  let live=true,busy=false,secret='',shareGate=null;const m=UI.modal(action==='copy'?(family==='ipv6'?'复制 IPv6 节点链接':'复制节点链接'):action==='view'?'查看节点链接':action==='import_shadowrocket'?'导入 Shadowrocket':'导入 v2rayN',body,{trigger,onClose:()=>{live=false;secret='';body.replaceChildren();if(editor===m)editor=null}});editor=m;
+  try{const g=await gate(id);if(!live)return;if(!g.share||!g.actions?.[action]||(family==='ipv6'&&!g.ipv6_share))throw Error(g.reason||'此入站不支持该操作');shareGate=g;for(const p of g.profiles||[])select.add(new Option(p.label,p.id));confirm.disabled=!select.options.length;
    if(action.startsWith('import_'))text(notice,'使用客户端的“从剪贴板导入”功能。浏览器不会通过 URL 参数传递连接凭据；本页不能确认客户端是否已导入。');
   }catch(e){text(status,e.message)}
   body.onsubmit=async e=>{e.preventDefault();if(busy||!live)return;busy=true;confirm.disabled=true;try{
    if(!shareGate)throw Error('请重新打开菜单后操作');const nonce=shareGate.nonce;shareGate=null;
-   const retrieve=async()=>{const result=await api('control/share','POST',{node_id:id,nonce,action,profile:select.value});if(!live)throw Error('操作已关闭');return result.link};
+   const retrieve=async()=>{const result=await api('control/share','POST',{node_id:id,nonce,action,family,profile:select.value});if(!live)throw Error('操作已关闭');return result.link};
    if(action==='view'){secret=await retrieve();if(!live)return}
    else {const copied=await UI.copyRequested(retrieve);if(live&&copied)text(status,action==='copy'?'':('已复制，请在 '+(action==='import_shadowrocket'?'Shadowrocket':'v2rayN')+' 中选择“从剪贴板导入”。'))}
    if(action==='view'){let input=body.querySelector('textarea');if(!input){input=node('textarea');input.readOnly=true;input.rows=4;input.autocomplete='off';input.spellcheck=false;input.setAttribute('aria-label','敏感节点链接');body.append(input)}input.value=secret;text(status,'关闭后清除；请勿截图或转发。')}
@@ -65,13 +65,13 @@ const NodeControl=(()=>{
   }
 
   if(me.role!=='admin') {personal=node('button','action-item');personal.append(UI.icon('outbounds'),node('span','','管理个人出站'));personal.hidden=true;personal.type='button';personal.onclick=()=>{m.force();PersonalOutbounds.open(id,trigger)};body.append(personal)}
-  for(const [title,icon,action]of [['导入 Shadowrocket','import','import_shadowrocket'],['导入 v2rayN','import','import_v2rayn'],['复制节点链接','copy','copy'],['查看节点链接','info','view'],['更换节点出站 IP','change','change'],['恢复原始出站','restore','restore']]){
-   const b=node('button','action-item'+(action==='restore'?' danger':''));b.type='button';b.disabled=true;b.append(UI.icon(icon),node('span','',title));body.append(b);items.push([b,action]);if(me?.role!=='admin')b.hidden=!operations[action];b.onclick=()=>{if(b.disabled)return;m.force();if(action==='change'||action==='restore')edit(id,trigger,action==='restore');else share(id,action,trigger)}
+  for(const [title,icon,action]of [['导入 Shadowrocket','import','import_shadowrocket'],['导入 v2rayN','import','import_v2rayn'],['复制节点链接','copy','copy'],['复制 IPv6 节点链接','copy','copy_ipv6'],['查看节点链接','info','view'],['更换节点出站 IP','change','change'],['恢复原始出站','restore','restore']]){
+   const b=node('button','action-item'+(action==='restore'?' danger':''));b.type='button';b.disabled=true;b.append(UI.icon(icon),node('span','',title));body.append(b);const family=action==='copy_ipv6'?'ipv6':'';const permission=family?'copy':action;items.push([b,permission,family]);if(me?.role!=='admin')b.hidden=!operations[permission];b.onclick=()=>{if(b.disabled)return;m.force();if(action==='change'||action==='restore')edit(id,trigger,action==='restore');else share(id,permission,trigger,family)}
   }
   const previewOnly=node('button','action-item');previewOnly.type='button';previewOnly.hidden=true;previewOnly.append(UI.icon('change'),node('span','','解析出站链接（只读）'));previewOnly.onclick=()=>{m.force();edit(id,trigger,false,true)};body.append(previewOnly);
   const status=node('p','notice','正在检查独立权限与入站资料…');body.append(status);
   const del=node('button','action-item danger');del.hidden=me?.role!=='admin';del.type='button';del.disabled=true;del.append(UI.icon('delete'),node('span','','删除节点'));del.onclick=()=>{m.force();mutate(id,trigger,'delete')};body.append(del);const m=UI.modal(r.t.name,body,{trigger,variant:'action-sheet',onClose:()=>{if(menu===m)menu=null;if(!editor&&!menu)key=null}});menu=m;
-  try{const g=await gate(id);if(menu!==m||!m.d.open)return;if(personal)personal.hidden=!operations.change||!g.actions?.change;del.disabled=!g.delete;del.title=g.delete_reason||'';for(const[b,action]of items){if(me?.role!=='admin')b.hidden=!g.actions?.[action];b.disabled=action==='change'?!g.apply||g.actions?.change===false:action==='restore'?!g.restore:!g.share||!g.actions?.[action];b.title=b.disabled?(action==='restore'?(g.restore_reason||g.reason):g.reason)||'此入站、权限或控制条件不满足':''}previewOnly.hidden=!!g.apply||!g.preview||g.actions?.change===false;text(status,g.reason+(g.delete_reason?'；删除：'+g.delete_reason:'')+(!g.restore&&g.restore_reason?'；恢复：'+g.restore_reason:''))}catch(e){if(menu===m)text(status,e.message)}
+  try{const g=await gate(id);if(menu!==m||!m.d.open)return;if(personal)personal.hidden=!operations.change||!g.actions?.change;del.disabled=!g.delete;del.title=g.delete_reason||'';for(const[b,action,family]of items){if(me?.role!=='admin')b.hidden=!g.actions?.[action];b.disabled=action==='change'?!g.apply||g.actions?.change===false:action==='restore'?!g.restore:!g.share||!g.actions?.[action]||(family==='ipv6'&&!g.ipv6_share);b.title=b.disabled?(action==='restore'?(g.restore_reason||g.reason):g.reason)||'此入站、权限或控制条件不满足':''}previewOnly.hidden=!!g.apply||!g.preview||g.actions?.change===false;text(status,g.reason+(g.delete_reason?'；删除：'+g.delete_reason:'')+(!g.restore&&g.restore_reason?'；恢复：'+g.restore_reason:''))}catch(e){if(menu===m)text(status,e.message)}
  }
  function confirmationText(r,e,change){
   if(!e)return '缺少可靠影响预览，请重新预览。';

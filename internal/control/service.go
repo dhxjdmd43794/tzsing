@@ -92,6 +92,7 @@ type serviceRequest struct {
 	Link         string               `json:"link"`
 	Plan         string               `json:"plan"`
 	Action       string               `json:"action,omitempty"`
+	Family       string               `json:"family,omitempty"`
 	Profile      string               `json:"profile"`
 	Label        string               `json:"label"`
 }
@@ -641,6 +642,11 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/uuid-catalog" {
 		catalog := UUIDCatalog(raw)
+		for _, item := range catalog["inbounds"].([]any) {
+			i := object(item)
+			_, ready := IPv6Endpoint(c.Config.Endpoints[text(i["tag"])])
+			i["ipv6_ready"] = ready
+		}
 		catalog["apply"] = writeEnabled
 		if c.policyReady() {
 			caps := catalog["capabilities"].(map[string]any)
@@ -671,6 +677,12 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if (v.Node.Quota != 0 || v.Node.ExpiresAt != 0) && !c.policyReady() {
 			fail(503, "可靠限制执行器尚未运行，未保存或应用")
 			return
+		}
+		if v.Node.IPv6 != nil && *v.Node.IPv6 {
+			if _, ok := IPv6Endpoint(c.Config.Endpoints[v.Node.Inbound]); !ok {
+				fail(422, "此入站尚无经验证的 IPv6 入口")
+				return
+			}
 		}
 		candidate, summary, err := UUIDCandidate(raw, *v.Node)
 		if err != nil {
@@ -839,9 +851,22 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if !writeEnabled {
 			deleteReason = reason
 		}
-		respond(map[string]any{"delete": writeEnabled && deleteErr == nil, "delete_reason": deleteReason, "restore_reason": restoreReason, "apply": writeEnabled && (v.AuthID == "" || text(in["type"]) == "vless") && supportsNode(in) && (v.AuthID != "" || len(array(in["users"])) <= 1), "restore": writeEnabled && (v.AuthID != "" || len(array(in["users"])) <= 1) && journals[journalKey].Outbound != nil, "share": (v.AuthID == "" || text(in["type"]) == "vless") && len(Profiles(in, c.Config.Endpoints[v.Tag])) > 0, "profiles": Profiles(in, c.Config.Endpoints[v.Tag]), "outbounds": UUIDCatalog(raw)["outbounds"], "preview": true, "reason": reason, "impact": impact})
+		_, ipv6Ready := IPv6Endpoint(c.Config.Endpoints[v.Tag])
+		respond(map[string]any{"ipv6_share": ipv6Ready, "delete": writeEnabled && deleteErr == nil, "delete_reason": deleteReason, "restore_reason": restoreReason, "apply": writeEnabled && (v.AuthID == "" || text(in["type"]) == "vless") && supportsNode(in) && (v.AuthID != "" || len(array(in["users"])) <= 1), "restore": writeEnabled && (v.AuthID != "" || len(array(in["users"])) <= 1) && journals[journalKey].Outbound != nil, "share": (v.AuthID == "" || text(in["type"]) == "vless") && len(Profiles(in, c.Config.Endpoints[v.Tag])) > 0, "profiles": Profiles(in, c.Config.Endpoints[v.Tag]), "outbounds": UUIDCatalog(raw)["outbounds"], "preview": true, "reason": reason, "impact": impact})
 	case "/share":
-		link, e := Share(in, c.Config.Endpoints[v.Tag], v.Profile, v.Label)
+		ep := c.Config.Endpoints[v.Tag]
+		if v.Family == "ipv6" {
+			var ok bool
+			ep, ok = IPv6Endpoint(ep)
+			if !ok {
+				fail(422, "此入站未配置经验证的 IPv6 入口")
+				return
+			}
+		} else if v.Family != "" {
+			fail(422, "不支持的地址类型")
+			return
+		}
+		link, e := Share(in, ep, v.Profile, v.Label)
 		if e != nil {
 			fail(422, "此入站或认证资料不支持分享")
 			return

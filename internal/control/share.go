@@ -14,6 +14,7 @@ import (
 
 type Endpoint struct {
 	Host     string `json:"host"`
+	IPv6     string `json:"ipv6,omitempty"`
 	Port     int    `json:"port"`
 	Verified bool   `json:"verified"`
 }
@@ -148,4 +149,15 @@ func IdentityInbound(in map[string]any, id string) (map[string]any, error) {
 	}
 	scoped["users"] = []any{selected}
 	return scoped, nil
+}
+
+// IPv6Endpoint preserves the verified port and uses only an explicitly configured
+// global IPv6 address. Never infer an inbound address from the outbound IP.
+func IPv6Endpoint(ep Endpoint) (Endpoint, bool) {
+	ip := net.ParseIP(ep.IPv6)
+	if !ep.Verified || ip == nil || ip.To4() != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ep.Port < 1 || ep.Port > 65535 {
+		return Endpoint{}, false
+	}
+	ep.Host = ip.String()
+	return ep, true
 }
