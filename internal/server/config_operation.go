@@ -101,6 +101,16 @@ func (a *App) finishConfigOperation(id string, out map[string]any) error {
 	if state == "succeeded" {
 		if kind == "outbound-apply" {
 			tag, _ := out["tag"].(string)
+			if oldTag, _ := out["old_tag"].(string); oldTag != "" && oldTag != tag {
+				for _, table := range outboundRenameTables {
+					if _, e = tx.Exec("UPDATE "+table+" SET tag=? WHERE server=? AND tag=?", tag, a.ControlServer, oldTag); e != nil {
+						return e
+					}
+				}
+				if _, e = tx.Exec("UPDATE outbound_registry SET tag=? WHERE server=? AND tag=?", tag, a.ControlServer, oldTag); e != nil {
+					return e
+				}
+			}
 			if out["deleted"] == true {
 				_, e = tx.Exec("DELETE FROM nodes WHERE server=? AND tag=?", a.ControlServer, tag)
 			} else if tag != "" {
@@ -109,7 +119,7 @@ func (a *App) finishConfigOperation(id string, out map[string]any) error {
 					_, e = tx.Exec("UPDATE outbound_registry SET name=? WHERE server=? AND tag=?", name, a.ControlServer, tag)
 				}
 			}
-		} else if cleanup {
+		} else if cleanup && out["auth_name_changed"] != true {
 			_, e = tx.Exec("DELETE FROM uuid_bindings WHERE node_id=?", node)
 		}
 		if e != nil {

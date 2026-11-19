@@ -38,6 +38,7 @@ type ServiceConfig struct {
 	Endpoints      map[string]Endpoint `json:"endpoints"`
 }
 type plan struct {
+	RenameFrom, RenameTo              string
 	Operation                         string
 	UUIDOperation                     string
 	Policy                            *policy.Limit
@@ -77,6 +78,7 @@ type serviceRequest struct {
 	Base         json.RawMessage      `json:"base,omitempty"`
 	Candidate    json.RawMessage      `json:"candidate,omitempty"`
 	Hash         string               `json:"hash,omitempty"`
+	AuthName     string               `json:"auth_name,omitempty"`
 	RealitySNI   string               `json:"reality_sni,omitempty"`
 	ExpectedIP   string               `json:"expected_ip,omitempty"`
 	OutboundNode *OutboundNodeRequest `json:"outbound_node,omitempty"`
@@ -249,6 +251,9 @@ func (c *Controller) apply(p plan) error {
 	if e != nil {
 		return e
 	}
+	if isRename(p) && digest(raw) != p.Hash {
+		return ErrScope
+	}
 	if digest(raw) != p.Hash {
 		if len(p.Base) == 0 || digest(p.Base) != p.Hash {
 			return ErrScope
@@ -320,8 +325,15 @@ func (c *Controller) apply(p plan) error {
 	if e != nil {
 		return e
 	}
-	if p.Action == "delete" && p.JournalHash != "" && digest(canonical(journals)) != p.JournalHash {
-		return errors.New("管理快照在预览后发生变化；未删除，请重新确认")
+	if (p.Action == "delete" || isRename(p)) && p.JournalHash != "" && digest(canonical(journals)) != p.JournalHash {
+		return errors.New("管理快照在预览后发生变化；未应用，请重新确认")
+	}
+	if isRename(p) {
+		for key, s := range journals {
+			if _, err := renameSnapshot(key, s, original, candidate, p); err != nil {
+				return err
+			}
+		}
 	}
 	oldJournals := map[string]Snapshot{}
 	for k, v := range journals {
@@ -396,7 +408,7 @@ func (c *Controller) apply(p plan) error {
 			return rollback(e)
 		}
 	}
-	if p.Action != "" && p.Action != "outbound-save" && p.Action != "outbound-delete" && c.Hooks == nil && text(findInbound(candidate, p.Tag)["type"]) == "vless" {
+	if p.Action != "" && p.Action != "outbound-save" && p.Action != "outbound-delete" && p.Action != "outbound-retag" && c.Hooks == nil && text(findInbound(candidate, p.Tag)["type"]) == "vless" {
 		peers := candidateMap(p.Candidate)
 		in := findInbound(peers, p.Tag)
 		users := []any{}
@@ -406,11 +418,14 @@ func (c *Controller) apply(p plan) error {
 				users = append(users, v)
 			}
 		}
-		if len(users) == 0 {
+		if len(users) == 0 && p.Action != "auth-name" {
 			return rollback(errors.New("没有可验证的未受影响 UUID"))
 		}
 		in["users"] = users
-		if e = c.probeNode(peers, p.Tag); e != nil {
+		if len(users) > 0 {
+			e = c.probeNode(peers, p.Tag)
+		}
+		if e != nil {
 			return rollback(errors.New("其他 UUID 健康检查失败"))
 		}
 	}
@@ -420,7 +435,7 @@ func (c *Controller) apply(p plan) error {
 		}
 	}
 	expectedExit := c.lastIP
-	if p.Action == "" || (p.Action == "create" && !identityDisabled(candidate, p.Tag, p.AuthID) && !c.policyDenies(p.Tag, p.AuthID)) {
+	if p.Action == "" || ((p.Action == "create" || p.Action == "auth-name") && !identityDisabled(candidate, p.Tag, p.AuthID) && !c.policyDenies(p.Tag, p.AuthID)) {
 		checked := candidateMap(p.Candidate)
 		if p.AuthID != "" {
 			scoped, err := IdentityInbound(findInbound(checked, p.Tag), p.AuthID)
@@ -459,13 +474,21 @@ func (c *Controller) apply(p plan) error {
 			}
 		}
 	}
-	if c.Config.ExitFile != "" && c.lastIP != "" && p.Action != "outbound-save" && p.Action != "outbound-delete" {
+	if c.Config.ExitFile != "" && c.lastIP != "" && p.Action != "outbound-save" && p.Action != "outbound-delete" && p.Action != "outbound-retag" {
 		receipt := map[string]any{"config_hash": digest(p.Candidate), "tag": p.Tag, "outbound": text(p.Snapshot.Outbound["tag"]), "ip": c.lastIP, "at": time.Now().Unix()}
 		atomicFile(c.Config.ExitFile, canonical(receipt), 0644)
 	}
 	// Rebase only snapshots whose baseline exactly matches the validated input.
 	// Trusted internal identity changes can evolve policy; external edits cannot.
 	for key, snapshot := range journals {
+		if isRename(p) {
+			next, err := renameSnapshot(key, snapshot, original, candidate, p)
+			if err != nil {
+				return rollback(err)
+			}
+			journals[key] = next
+			continue
+		}
 		if p.Action == "outbound-save" && text(snapshot.Outbound["tag"]) == p.Tag && !snapshot.ExistingOutbound {
 			snapshot.Outbound = p.Snapshot.Outbound
 		}
@@ -495,7 +518,7 @@ func (c *Controller) apply(p plan) error {
 		return rollback(errors.New("恢复快照持久化失败"))
 	}
 	if p.Operation != "" {
-		if e = c.saveApplyResult(p.Operation, applyResult{State: "succeeded", OK: true, Tag: p.Tag, IP: c.lastIP, Deleted: p.Action == "outbound-delete"}); e != nil {
+		if e = c.saveApplyResult(p.Operation, applyResult{State: "succeeded", OK: true, Tag: p.Tag, OldTag: renameOldTag(p), AuthNameChanged: p.Action == "auth-name", IP: c.lastIP, Deleted: p.Action == "outbound-delete"}); e != nil {
 			return rollback(errors.New("应用结果持久化失败"))
 		}
 	}
@@ -852,7 +875,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deleteReason = reason
 		}
 		_, ipv6Ready := IPv6Endpoint(c.Config.Endpoints[v.Tag])
-		respond(map[string]any{"ipv6_share": ipv6Ready, "delete": writeEnabled && deleteErr == nil, "delete_reason": deleteReason, "restore_reason": restoreReason, "apply": writeEnabled && (v.AuthID == "" || text(in["type"]) == "vless") && supportsNode(in) && (v.AuthID != "" || len(array(in["users"])) <= 1), "restore": writeEnabled && (v.AuthID != "" || len(array(in["users"])) <= 1) && journals[journalKey].Outbound != nil, "share": (v.AuthID == "" || text(in["type"]) == "vless") && len(Profiles(in, c.Config.Endpoints[v.Tag])) > 0, "profiles": Profiles(in, c.Config.Endpoints[v.Tag]), "outbounds": UUIDCatalog(raw)["outbounds"], "preview": true, "reason": reason, "impact": impact})
+		respond(map[string]any{"auth_name": statusAuthName(in, v.AuthID), "ipv6_share": ipv6Ready, "delete": writeEnabled && deleteErr == nil, "delete_reason": deleteReason, "restore_reason": restoreReason, "apply": writeEnabled && (v.AuthID == "" || text(in["type"]) == "vless") && supportsNode(in) && (v.AuthID != "" || len(array(in["users"])) <= 1), "restore": writeEnabled && (v.AuthID != "" || len(array(in["users"])) <= 1) && journals[journalKey].Outbound != nil, "share": (v.AuthID == "" || text(in["type"]) == "vless") && len(Profiles(in, c.Config.Endpoints[v.Tag])) > 0, "profiles": Profiles(in, c.Config.Endpoints[v.Tag]), "outbounds": UUIDCatalog(raw)["outbounds"], "preview": true, "reason": reason, "impact": impact})
 	case "/share":
 		ep := c.Config.Endpoints[v.Tag]
 		if v.Family == "ipv6" {
@@ -916,6 +939,10 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if v.Action == "delete" {
 				p.Candidate, e = DeleteInbound(raw, v.Tag, v.AuthID, journals)
+				p.JournalHash = digest(canonical(journals))
+			} else if v.Action == "auth-name" {
+				p.Candidate, p.RenameFrom, e = renameAuthUser(raw, v.Tag, v.AuthID, v.AuthName)
+				p.RenameTo = v.AuthName
 				p.JournalHash = digest(canonical(journals))
 			} else {
 				p.Candidate, e = IdentityMutation(raw, v.Tag, v.AuthID, v.Action)
@@ -994,7 +1021,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(409, e.Error())
 			return
 		}
-		respond(map[string]bool{"ok": true})
+		respond(map[string]bool{"ok": true, "auth_name_changed": p.Action == "auth-name"})
 	default:
 		fail(404, "操作不支持")
 	}

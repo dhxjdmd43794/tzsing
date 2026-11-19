@@ -59,9 +59,10 @@ const NodeControl=(()=>{
  async function show(id,trigger){
   if(!me)return;menu?.force();const r=rows.get(id);if(!r)return;key=id;
   const body=node('div','action-list'),items=[];let personal=null;
-  for(const [title,action] of [['重命名显示名称','rename'],['编辑月流量额度','quota'],['编辑到期时间','expiry'],['启用 / 停用','state'],['查看流量详情','details']]){
+  for(const [title,action] of [['重命名显示名称','rename'],['修改 NAME（认证用户名称）','auth-name'],['编辑月流量额度','quota'],['编辑到期时间','expiry'],['启用 / 停用','state'],['查看流量详情','details']]){
+   if(action==='auth-name'&&(!r.t.auth_id||r.t.type!=='vless'))continue;
    if(me?.role!=='admin'&&action!=='details'&&(action!=='rename'||!operations.rename))continue;
-   const b=node('button','action-item','');b.type='button';b.append(UI.icon(({rename:'edit',details:'chart',quota:'quota',expiry:'calendar',state:'power'})[action]),node('span','',title));body.append(b);b.onclick=()=>{m.force();if(action==='rename')rename(id,trigger);else if(action==='details')showHistory(id);else if(action==='state')mutate(id,trigger);else policy(id,trigger)};
+   const b=node('button','action-item','');b.type='button';b.append(UI.icon(({rename:'edit','auth-name':'edit',details:'chart',quota:'quota',expiry:'calendar',state:'power'})[action]),node('span','',title));body.append(b);b.onclick=()=>{m.force();if(action==='auth-name')authName(id,trigger);else if(action==='rename')rename(id,trigger);else if(action==='details')showHistory(id);else if(action==='state')mutate(id,trigger);else policy(id,trigger)};
   }
 
   if(me.role!=='admin') {personal=node('button','action-item');personal.append(UI.icon('outbounds'),node('span','','管理个人出站'));personal.hidden=true;personal.type='button';personal.onclick=()=>{m.force();PersonalOutbounds.open(id,trigger)};body.append(personal)}
@@ -109,6 +110,16 @@ const NodeControl=(()=>{
    }catch(err){if(live){text(preview,'');UI.notify(err.message,'error')}}finally{if(live)save.disabled=false}
   };
  }
+ async function authName(id,trigger){
+  const r=rows.get(id);if(!r||me?.role!=='admin')return;
+  const f=node('form','control-body'),label=node('label','','NAME（认证用户名称）'),input=node('input'),save=node('button','primary','预览修改 NAME');input.value=r.t.auth_name||'';input.required=true;input.maxLength=128;label.append(input);f.append(node('p','notice','修改真实认证名称并同步认证路由；UUID、监听端口、密钥、权限及流量历史保留。保存需重启 sing-box。'),label,save);
+  let live=true;const m=UI.modal('修改入站 NAME',f,{trigger,onClose:()=>live=false});editor=m;save.disabled=true;try{const g=await gate(id);if(!live)return;input.value=g.auth_name||'';save.disabled=!g.auth_name}catch(e){if(live)UI.notify(e.message,'error')}
+  f.onsubmit=async e=>{e.preventDefault();if(save.disabled||!f.reportValidity())return;save.disabled=true;input.disabled=true;try{
+   let p;const preview=async()=>{const g=await gate(id);p=await api('control/preview','POST',{node_id:id,nonce:g.nonce,edit_version:g.edit_version,action:'auth-name',auth_name:input.value.trim()});if(!p.writable||!p.effects)throw Error(p.reason||'配置写入条件未满足')};await preview();if(!live)return;
+   let result;if(!await UI.confirm('确认修改入站 NAME',confirmationText(r,p.effects,'NAME：'+input.value.trim()),'确认应用',{onConfirm:async()=>{if(!live)throw Error('编辑已关闭');if(!p)await preview();const nonce=p.nonce;p=null;result=await ConfigTransactions.submit('control/apply',{node_id:id,nonce},'入站 NAME 已修改')}}))return;
+   if(!result||!live)return;m.force();UI.notify('入站 NAME 已修改');update(await api('snapshot'));if(currentPage==='nodes')await loadNodeAdmin();
+  }catch(e){if(live)UI.notify(e.message,'error')}finally{if(live){save.disabled=false;input.disabled=false}}};
+ }
  async function mount(id,host){
   const r=rows.get(id);if(!r||me?.role!=='admin')return;
   const nameForm=node('form'),name=node('input'),saveName=node('button','primary','保存名称');name.value=r.t.global_name||r.t.name;name.maxLength=128;const label=node('label','','名称');label.append(name);nameForm.append(label,saveName);host.append(nameForm);
@@ -116,7 +127,7 @@ const NodeControl=(()=>{
   let editVersion='';const routeForm=node('form'),outbound=node('select'),saveRoute=node('button','primary','保存出站绑定'),routeLabel=node('label','','当前出站');routeLabel.append(outbound);routeForm.append(routeLabel,saveRoute);host.append(routeForm);saveRoute.disabled=true;
   try{const g=await gate(id);editVersion=g.edit_version||'';for(const o of g.outbounds||[])outbound.add(outboundOption(o,' · '+o.type));outbound.value=r.t.egress;saveRoute.disabled=!g.apply||!outbound.options.length}catch(e){host.append(node('p','notice',e.message))}
   routeForm.onsubmit=async e=>{e.preventDefault();if(saveRoute.disabled)return;saveRoute.disabled=true;try{const g=await gate(id),p=await api('control/preview','POST',{node_id:id,outbound:outbound.value,nonce:g.nonce,edit_version:editVersion});if(!p.writable||!p.effects)throw Error(p.reason||'绑定条件未满足');if(!await UI.confirm('确认更换出站',confirmationText(r,p.effects,'绑定：'+(outbound.selectedOptions[0]?.text||outbound.value)),'确认应用'))return;if(!await ConfigTransactions.submit('control/apply',{node_id:id,nonce:p.nonce},'节点出站已更换'))return;UI.notify('出站绑定已生效')}catch(e){UI.notify(e.message,'error')}finally{saveRoute.disabled=false}};
-  const tools=node('div','row-actions');for(const [title,fn]of [['月额度与到期时间',b=>policy(id,b)],['启用 / 停用',b=>mutate(id,b)],['恢复原出站',b=>edit(id,b,true)],['删除入站',b=>mutate(id,b,'delete')]]){const b=node('button','',title);b.type='button';b.onclick=()=>fn(b);tools.append(b)}host.append(tools);
+  const tools=node('div','row-actions');for(const [title,fn]of [['修改 NAME（认证用户名称）',b=>authName(id,b)],['月额度与到期时间',b=>policy(id,b)],['启用 / 停用',b=>mutate(id,b)],['恢复原出站',b=>edit(id,b,true)],['删除入站',b=>mutate(id,b,'delete')]]){const b=node('button','',title);b.type='button';b.onclick=()=>fn(b);tools.append(b)}host.append(tools);
  }
  return {show,reconcile,invalidate,mount};
 })();

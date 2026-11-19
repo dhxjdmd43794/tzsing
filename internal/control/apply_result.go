@@ -9,12 +9,14 @@ import (
 
 // Separate from UUID receipts to preserve the existing create recovery protocol.
 type applyResult struct {
-	State   string `json:"state"`
-	OK      bool   `json:"ok"`
-	Tag     string `json:"tag,omitempty"`
-	IP      string `json:"ip,omitempty"`
-	Deleted bool   `json:"deleted,omitempty"`
-	Error   string `json:"error,omitempty"`
+	AuthNameChanged bool   `json:"auth_name_changed,omitempty"`
+	OldTag          string `json:"old_tag,omitempty"`
+	State           string `json:"state"`
+	OK              bool   `json:"ok"`
+	Tag             string `json:"tag,omitempty"`
+	IP              string `json:"ip,omitempty"`
+	Deleted         bool   `json:"deleted,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 func (c *Controller) applyResultPath(id string) string {

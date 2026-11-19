@@ -16,6 +16,7 @@ import (
 // OutboundNodeRequest is accepted only across the authenticated Unix socket.
 // No response ever contains the submitted link or proxy credentials.
 type OutboundNodeRequest struct {
+	NewTag    string         `json:"new_tag,omitempty"`
 	CreateTag string         `json:"create_tag,omitempty"`
 	Tag       string         `json:"tag"`
 	Link      string         `json:"link"`
@@ -119,6 +120,9 @@ func safeOutbound(o map[string]any) bool {
 func outboundCandidate(raw []byte, v OutboundNodeRequest, action string) ([]byte, map[string]any, error) {
 	config := candidateMap(raw)
 	old := findOutbound(config, v.Tag)
+	if action == "retag" {
+		return renameOutbound(raw, v.Tag, v.NewTag)
+	}
 	if action == "delete" {
 		if old == nil {
 			return nil, nil, ErrScope
@@ -295,7 +299,7 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 		return
 	}
 	if r.URL.Path == "/outbound-preview" {
-		if v.OutboundNode == nil || v.Action != "save" && v.Action != "delete" {
+		if v.OutboundNode == nil || v.Action != "save" && v.Action != "delete" && v.Action != "retag" {
 			fail(400, "缺少出站配置或操作")
 			return
 		}
@@ -306,7 +310,7 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 		}
 		// Persist the same public address that was validated. A creator-controlled
 		// DNS name must not rebind to a management address after the preview.
-		if out != nil && text(out["type"]) != "direct" && c.Hooks == nil {
+		if v.Action != "retag" && out != nil && text(out["type"]) != "direct" && c.Hooks == nil {
 			pinned, err := pinPublic(out)
 			if err != nil {
 				fail(422, err.Error())
@@ -332,7 +336,7 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 			return
 		}
 		c.lastIP = ""
-		if out != nil {
+		if out != nil && v.Action != "retag" {
 			if e = c.probe(out); e != nil {
 				fail(422, e.Error())
 				return
@@ -350,12 +354,25 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 			fail(429, "预览过多")
 			return
 		}
+		journals, err := c.journals()
+		if err != nil {
+			fail(503, "恢复快照不可用")
+			return
+		}
+		if v.Action == "retag" {
+			for _, s := range journals {
+				if !s.ExistingOutbound && text(s.Outbound["tag"]) == v.OutboundNode.Tag {
+					fail(409, "此出站由恢复快照管理，请先恢复原出站后再修改 TAG")
+					return
+				}
+			}
+		}
 		token := auth.Random()
 		tag := v.OutboundNode.Tag
 		if out != nil {
 			tag = text(out["tag"])
 		}
-		c.plans[auth.Digest(token)] = plan{Base: append([]byte(nil), raw...), Hash: digest(raw), Tag: tag, Action: "outbound-" + v.Action, Candidate: candidate, Snapshot: Snapshot{Outbound: out}, Expires: time.Now().Add(2 * time.Minute)}
+		c.plans[auth.Digest(token)] = plan{Base: append([]byte(nil), raw...), Hash: digest(raw), Tag: tag, RenameFrom: v.OutboundNode.Tag, RenameTo: v.OutboundNode.NewTag, JournalHash: digest(canonical(journals)), Action: "outbound-" + v.Action, Candidate: candidate, Snapshot: Snapshot{Outbound: out}, Expires: time.Now().Add(2 * time.Minute)}
 		send(map[string]any{"plan": token, "tag": tag, "ip": c.lastIP, "restart": true, "reason": "出站保存将重启整个 sing-box，共享 443 连接可能中断；失败自动恢复原配置并验证服务。"})
 		return
 	}
@@ -370,7 +387,7 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 			fail(409, e.Error())
 			return
 		}
-		send(map[string]any{"ok": true, "tag": p.Tag, "ip": c.lastIP, "deleted": p.Action == "outbound-delete"})
+		send(map[string]any{"ok": true, "tag": p.Tag, "ip": c.lastIP, "deleted": p.Action == "outbound-delete", "old_tag": renameOldTag(p)})
 		return
 	}
 	fail(404, "未知操作")

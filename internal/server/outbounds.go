@@ -102,6 +102,28 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 		reply(w, 200, map[string]bool{"ok": true})
 		return
 	}
+	if v.Action == "retag" {
+		for _, table := range outboundRenameTables {
+			var count int
+			if err := a.DB.QueryRow("SELECT count(*) FROM "+table+" WHERE server=? AND tag=?", a.ControlServer, v.Node.NewTag).Scan(&count); err != nil {
+				fail(w, 500)
+				return
+			}
+			if count != 0 {
+				reply(w, 409, map[string]string{"error": "新 TAG 已存在管理或历史记录，请使用其他 TAG"})
+				return
+			}
+		}
+		var count int
+		if err := a.DB.QueryRow("SELECT count(*) FROM outbound_registry WHERE server=? AND tag=?", a.ControlServer, v.Node.NewTag).Scan(&count); err != nil {
+			fail(w, 500)
+			return
+		}
+		if count != 0 {
+			reply(w, 409, map[string]string{"error": "新 TAG 已存在管理记录"})
+			return
+		}
+	}
 	if v.Action == "test" {
 		out, status := a.hostControl(r.Context(), "outbound-test", map[string]string{"outbound": v.Node.Tag})
 		reply(w, status, out)
@@ -132,7 +154,7 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 		a.configOperationStatus(w, r, u, v.Nonce)
 		return
 	}
-	if v.Action != "save" && v.Action != "delete" {
+	if v.Action != "save" && v.Action != "delete" && v.Action != "retag" {
 		fail(w, 400)
 		return
 	}
@@ -174,3 +196,5 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 	}
 	reply(w, status, out)
 }
+
+var outboundRenameTables = []string{"nodes", "grants", "history", "counters", "daily_flow", "monthly_flow", "monthly", "billing_usage", "exit_cache"}

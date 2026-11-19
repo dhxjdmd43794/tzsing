@@ -75,6 +75,7 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		return
 	}
 	var v struct {
+		AuthName    string `json:"auth_name,omitempty"`
 		Family      string `json:"family,omitempty"`
 		EditVersion string `json:"edit_version"`
 		Node        string `json:"node_id"`
@@ -157,6 +158,9 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 	if path == "status" {
 		out, status := a.hostControl(r.Context(), "status", payload)
 		if status == 200 {
+			if fresh.Role != "admin" {
+				delete(out, "auth_name")
+			}
 			if fresh.Role == "admin" {
 				a.nameOutboundChoices(out["outbounds"])
 			}
@@ -241,11 +245,12 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 			payload["outbound"] = v.Outbound
 		}
 		if v.Action != "" {
-			if fresh.Role != "admin" || (v.Action != "enable" && v.Action != "disable" && v.Action != "delete") {
+			if fresh.Role != "admin" || (v.Action != "enable" && v.Action != "disable" && v.Action != "delete" && v.Action != "auth-name") {
 				fail(w, 403)
 				return
 			}
 			payload["action"] = v.Action
+			payload["auth_name"] = v.AuthName
 		}
 	case "restore-preview":
 		if n.Plan != "" {
