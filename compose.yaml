@@ -1,11 +1,13 @@
-name: tzsing
+name: tzsingbox
 services:
   web:
     build: .
-    image: tzsing:local
+    image: tzsingbox:local
     user: "65532:65532"
     restart: unless-stopped
     read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     pids_limit: 80
@@ -14,8 +16,6 @@ services:
       URL_PREFIX: ${URL_PREFIX:?set URL_PREFIX}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?set PUBLIC_ORIGIN}
       TRUSTED_PROXY: ${TRUSTED_PROXY:-}
-      CONTROL_SOCKET: ${CONTROL_SOCKET:-}
-      CONTROL_SERVER: ${CONTROL_SERVER:-local}
       GOMEMLIMIT: 192MiB
       GOMAXPROCS: "2"
     ports:
@@ -25,6 +25,10 @@ services:
       - ./data:/data
       - ./secrets/agent.crt:/secrets/agent.crt:ro
       - ./secrets/agent.key:/secrets/agent.key:ro
+    networks:
+      default: {}
+      gateway:
+        aliases: [tzsingbox-web]
     healthcheck:
       test: [CMD, /tzsingbox, health]
       interval: 20s
@@ -36,3 +40,8 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+networks:
+  default: {}
+  gateway:
+    external: true
+    name: ${GATEWAY_NETWORK:-go-emby-license_default}

@@ -134,10 +134,10 @@ func renameAuthUser(raw []byte, tag, id, name string) ([]byte, string, error) {
 }
 
 func renameSnapshot(key string, s Snapshot, original, candidate map[string]any, p plan) (Snapshot, error) {
-	// A rename must never make a stale external snapshot appear trustworthy.
-	if s.BaselineHash != snapshotBaseline(original, s) {
-		return s, fmt.Errorf("管理快照已与当前配置分叉，请先恢复或处理冲突")
-	}
+	// Renaming preserves bindings even when an older snapshot has diverged.
+	// Rebase only a matching baseline; retain stale hashes so restore still
+	// rejects external conflicts instead of silently trusting them.
+	matched := s.BaselineHash == snapshotBaseline(original, s)
 	next := s
 	next.Rules = array(preciseJSON(documentBytes(s.Rules)))
 	if s.Outbound != nil {
@@ -151,19 +151,28 @@ func renameSnapshot(key string, s Snapshot, original, candidate map[string]any, 
 		}
 	} else {
 		renameReferences(next.Rules, map[string]bool{"auth_user": true}, p.RenameFrom, p.RenameTo)
-		if key == identityKey(p.Tag, p.AuthID) {
-			before, e := identityUser(original, p.Tag, p.AuthID)
-			if e != nil || s.InboundHash != digest(canonical(before)) {
-				return s, ErrScope
+		var before, after map[string]any
+		switch key {
+		case identityKey(p.Tag, p.AuthID):
+			var err error
+			before, err = identityUser(original, p.Tag, p.AuthID)
+			if err != nil {
+				return s, err
 			}
-			after, e := identityUser(candidate, p.Tag, p.AuthID)
-			if e != nil {
-				return s, e
+			after, err = identityUser(candidate, p.Tag, p.AuthID)
+			if err != nil {
+				return s, err
 			}
+		case p.Tag:
+			before, after = findInbound(original, p.Tag), findInbound(candidate, p.Tag)
+		}
+		if before != nil && s.InboundHash == digest(canonical(before)) {
 			next.InboundHash = digest(canonical(after))
 		}
 	}
-	next.BaselineHash = snapshotBaseline(candidate, next)
+	if matched {
+		next.BaselineHash = snapshotBaseline(candidate, next)
+	}
 	return next, nil
 }
 

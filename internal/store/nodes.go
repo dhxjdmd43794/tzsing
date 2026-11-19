@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,9 +18,19 @@ func (s *Store) DefaultName() string {
 	return name
 }
 
+type presentationSettings struct{ raw, expiry, quota int }
+
+func (s *Store) presentationSettings() presentationSettings {
+	return presentationSettings{s.Setting("show_raw_tag", 0), s.Setting("show_expiry", 0), s.Setting("show_quota", 1)}
+}
+
 // Present is shared by snapshots, WebSocket and exports. Raw identity never
 // leaves this boundary for viewers when disclosure is disabled.
 func (s *Store) Present(u User, server string, t *model.Tag) error {
+	return s.present(u, server, t, s.presentationSettings())
+}
+
+func (s *Store) present(u User, server string, t *model.Tag, settings presentationSettings) error {
 	raw := t.Name
 	configName := t.AuthName
 	// Restore only attested last-good exits; old independent SOCKS probes are not trusted.
@@ -105,12 +116,19 @@ func (s *Store) Present(u User, server string, t *model.Tag) error {
 		s.QueryRow("SELECT upload,download FROM monthly_flow WHERE server=? AND tag=? AND month=?", server, raw, time.Now().UTC().Format("2006-01")).Scan(&t.MonthUpload, &t.MonthDownload)
 	}
 
-	if _, err := s.Exec("INSERT OR IGNORE INTO nodes(id,server,tag) VALUES(?,?,?)", auth.Random(), server, raw); err != nil {
-		return err
-	}
 	var global, personal string
 	var number int64
-	if err := s.QueryRow("SELECT rowid,id,name,quota FROM nodes WHERE server=? AND tag=?", server, raw).Scan(&number, &t.ID, &global, &t.Quota); err != nil {
+	lookup := func() error {
+		return s.QueryRow("SELECT rowid,id,name,quota FROM nodes WHERE server=? AND tag=?", server, raw).Scan(&number, &t.ID, &global, &t.Quota)
+	}
+	err := lookup()
+	if err == sql.ErrNoRows {
+		if _, err = s.Exec("INSERT OR IGNORE INTO nodes(id,server,tag) VALUES(?,?,?)", auth.Random(), server, raw); err != nil {
+			return err
+		}
+		err = lookup()
+	}
+	if err != nil {
 		return err
 	}
 	s.QueryRow("SELECT name FROM aliases WHERE user_id=? AND node_id=?", u.ID, t.ID).Scan(&personal)
@@ -145,7 +163,7 @@ func (s *Store) Present(u User, server string, t *model.Tag) error {
 	t.RawTag = ""
 	t.GlobalName = ""
 	t.NeedsName = false
-	show := u.Role == "admin" || s.Setting("show_raw_tag", 0) == 1
+	show := u.Role == "admin" || settings.raw == 1
 	if show {
 		t.RawTag = raw
 		if t.Identity == "inbound" {
@@ -222,10 +240,10 @@ func (s *Store) Present(u User, server string, t *model.Tag) error {
 		}
 	}
 	if u.Role != "admin" {
-		if s.Setting("show_expiry", 0) == 0 {
+		if settings.expiry == 0 {
 			t.ExpiresAt = 0
 		}
-		if s.Setting("show_quota", 1) == 0 {
+		if settings.quota == 0 {
 			t.Quota = 0
 		}
 	}
@@ -259,10 +277,10 @@ func (s *Store) Present(u User, server string, t *model.Tag) error {
 		}
 	}
 	if u.Role != "admin" {
-		if s.Setting("show_expiry", 0) == 0 {
+		if settings.expiry == 0 {
 			t.ExpiresAt = 0
 		}
-		if s.Setting("show_quota", 1) == 0 {
+		if settings.quota == 0 {
 			t.Quota = 0
 			t.BillingDay = 0
 			t.Timezone = ""
@@ -273,8 +291,8 @@ func (s *Store) Present(u User, server string, t *model.Tag) error {
 	if t.Accounting == "unavailable" {
 		t.MonthUsed = nil
 	}
-	t.ShowExpiry = s.Setting("show_expiry", 0) == 1
-	t.ShowQuota = s.Setting("show_quota", 1) == 1
+	t.ShowExpiry = settings.expiry == 1
+	t.ShowQuota = settings.quota == 1
 	if !t.ShowExpiry {
 		t.ExpiresAt = 0
 	}

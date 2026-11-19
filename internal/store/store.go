@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS grants(user_id INTEGER NOT NULL REFERENCES users(id) 
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,name TEXT NOT NULL,ip TEXT NOT NULL,event TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history(server TEXT NOT NULL,tag TEXT NOT NULL,minute INTEGER NOT NULL,up REAL NOT NULL,down REAL NOT NULL,upload INTEGER NOT NULL,download INTEGER NOT NULL,PRIMARY KEY(server,tag,minute));
 CREATE TABLE IF NOT EXISTS epochs(server TEXT NOT NULL,epoch TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(server,epoch));
+CREATE INDEX IF NOT EXISTS history_retention_minute ON history(minute);
+CREATE INDEX IF NOT EXISTS epochs_retention_at ON epochs(at);
+CREATE INDEX IF NOT EXISTS sessions_retention_expires ON sessions(expires);
+CREATE INDEX IF NOT EXISTS audit_retention_at ON audit(at);
 CREATE TABLE IF NOT EXISTS counters(server TEXT NOT NULL,tag TEXT NOT NULL,epoch TEXT NOT NULL,rawup INTEGER NOT NULL,rawdown INTEGER NOT NULL,totalup INTEGER NOT NULL,totaldown INTEGER NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(server,tag));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
 INSERT OR IGNORE INTO settings VALUES('sample_seconds',2),('retention_days',30),('show_raw_tag',0),('show_expiry',0),('show_quota',1);
@@ -145,6 +149,7 @@ func (s *Store) Allowed(u User, server, tag string) bool {
 func (s *Store) Views(u User) ([]model.View, error)           { return s.views(u, false) }
 func (s *Store) ManagementViews(u User) ([]model.View, error) { return s.views(u, true) }
 func (s *Store) views(u User, management bool) ([]model.View, error) {
+	settings := s.presentationSettings()
 	rows, e := s.Query("SELECT id,name,enabled,seen,report FROM servers ORDER BY name")
 	if e != nil {
 		return nil, e
@@ -192,17 +197,17 @@ func (s *Store) views(u User, management bool) ([]model.View, error) {
 					t.Egress = ""
 					t.IP = nil
 				}
-				if e := s.Present(u, r.id, &t); e != nil {
+				if e := s.present(u, r.id, &t, settings); e != nil {
 					return nil, e
 				}
-				if !management && s.Setting("show_raw_tag", 0) == 0 {
+				if !management && settings.raw == 0 {
 					t.RawTag = ""
 				}
 				if !management {
-					if s.Setting("show_expiry", 0) == 0 {
+					if settings.expiry == 0 {
 						t.ExpiresAt = 0
 					}
-					if s.Setting("show_quota", 1) == 0 {
+					if settings.quota == 0 {
 						t.Quota = 0
 						t.BillingDay = 0
 						t.Timezone = ""
@@ -233,7 +238,7 @@ func (s *Store) views(u User, management bool) ([]model.View, error) {
 			}
 			var id string
 			s.QueryRow("SELECT id FROM nodes WHERE server=? AND tag=?", r.id, logical.Egress).Scan(&id)
-			if e := s.Present(u, r.id, &logical); e != nil {
+			if e := s.present(u, r.id, &logical, settings); e != nil {
 				return nil, e
 			}
 			for i := range tags {

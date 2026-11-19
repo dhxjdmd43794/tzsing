@@ -373,7 +373,9 @@ func (a *App) ws(w http.ResponseWriter, r *http.Request, u store.User, token str
 	go func() {
 		defer c.Close()
 		defer func() { a.mu.Lock(); delete(a.sockets[u.ID], c); a.mu.Unlock() }()
-		tick := time.NewTicker(time.Second)
+		// Agent reports arrive at most once every two seconds.
+		// Match that cadence instead of rebuilding duplicate snapshots in between.
+		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
 		for {
 			select {

@@ -33,6 +33,8 @@ func (a *App) overlayPolicies(u store.User, views []model.View) {
 			json.Unmarshal(b, &a.policyCache.items)
 		}
 	}
+	showExpiry := a.DB.Setting("show_expiry", 0) == 1
+	showQuota := a.DB.Setting("show_quota", 1) == 1
 	for i := range views {
 		v := &views[i]
 		if v.ID != a.ControlServer || v.Report == nil {
@@ -49,8 +51,8 @@ func (a *App) overlayPolicies(u store.User, views []model.View) {
 				continue
 			}
 			t.PolicyState = s.Status
-			t.ShowExpiry = a.DB.Setting("show_expiry", 0) == 1
-			t.ShowQuota = a.DB.Setting("show_quota", 1) == 1
+			t.ShowExpiry = showExpiry
+			t.ShowQuota = showQuota
 			if t.ShowExpiry {
 				t.ExpiresAt = s.ExpiresAt
 				t.Timezone = s.Timezone
