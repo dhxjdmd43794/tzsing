@@ -35,7 +35,7 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db}
-	_, e = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+	_, e = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=8388608; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,role TEXT NOT NULL CHECK(role IN ('admin','user')),disabled INTEGER NOT NULL DEFAULT 0,hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,csrf TEXT NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY,name TEXT NOT NULL,token TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,epoch TEXT NOT NULL DEFAULT '',seq INTEGER NOT NULL DEFAULT 0,seen INTEGER NOT NULL DEFAULT 0,report BLOB);
@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS sessions_retention_expires ON sessions(expires);
 CREATE INDEX IF NOT EXISTS audit_retention_at ON audit(at);
 CREATE TABLE IF NOT EXISTS counters(server TEXT NOT NULL,tag TEXT NOT NULL,epoch TEXT NOT NULL,rawup INTEGER NOT NULL,rawdown INTEGER NOT NULL,totalup INTEGER NOT NULL,totaldown INTEGER NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(server,tag));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
-INSERT OR IGNORE INTO settings VALUES('sample_seconds',2),('retention_days',30),('show_raw_tag',0),('show_expiry',0),('show_quota',1);
+INSERT OR IGNORE INTO settings VALUES('sample_seconds',15),('retention_days',7),('show_raw_tag',0),('show_expiry',0),('show_quota',1);
 CREATE TABLE IF NOT EXISTS control_permissions(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,action TEXT NOT NULL CHECK(action IN ('change','restore','copy','import_shadowrocket','import_v2rayn','view')),PRIMARY KEY(user_id,action));
 CREATE TABLE IF NOT EXISTS user_operations(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,action TEXT NOT NULL CHECK(action IN ('change','rename','copy','import_shadowrocket','import_v2rayn')),PRIMARY KEY(user_id,action));
 CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -85,6 +85,9 @@ WHERE NOT EXISTS(SELECT 1 FROM preferences WHERE key='monthly_history_initialize
 GROUP BY server,tag,strftime('%Y-%m',minute*60,'unixepoch')
 ON CONFLICT(server,tag,month) DO UPDATE SET used=MAX(monthly.used,excluded.used);
 INSERT OR IGNORE INTO preferences VALUES('monthly_history_initialized','1');
+UPDATE settings SET value=MAX(value,15) WHERE key='sample_seconds' AND NOT EXISTS(SELECT 1 FROM preferences WHERE key='low_disk_v1');
+UPDATE settings SET value=MIN(value,7) WHERE key='retention_days' AND NOT EXISTS(SELECT 1 FROM preferences WHERE key='low_disk_v1');
+INSERT OR IGNORE INTO preferences VALUES('low_disk_v1','1');
 COMMIT;`)
 	if e != nil {
 		db.Close()
@@ -284,11 +287,49 @@ func (s *Store) Setting(k string, def int) int {
 	}
 	return v
 }
-func (s *Store) Cleanup() {
-	days := s.Setting("retention_days", 30)
-	s.Exec("DELETE FROM history WHERE minute<?", time.Now().Add(-time.Duration(days)*24*time.Hour).Unix()/60)
-	s.Exec("DELETE FROM epochs WHERE at<?", time.Now().Add(-7*24*time.Hour).Unix())
-	s.Exec("DELETE FROM sessions WHERE expires<?", time.Now().Unix())
-	s.Exec("DELETE FROM audit WHERE at<?", time.Now().Add(-90*24*time.Hour).Unix())
-	s.Exec("PRAGMA incremental_vacuum(100)")
+
+// Cleanup runs hourly. Detailed charts are short lived; billing totals and
+// current node configuration are independent of this history.
+func (s *Store) Cleanup() error {
+	now := time.Now().UTC()
+	days := max(1, min(90, s.Setting("retention_days", 7)))
+	tx, err := s.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []struct {
+		sql    string
+		cutoff any
+	}{
+		{"DELETE FROM history WHERE minute<?", now.Add(-time.Duration(days)*24*time.Hour).Unix() / 60},
+		{"DELETE FROM epochs WHERE at<?", now.Add(-7 * 24 * time.Hour).Unix()},
+		{"DELETE FROM sessions WHERE expires<?", now.Unix()},
+		{"DELETE FROM audit WHERE at<?", now.Add(-30 * 24 * time.Hour).Unix()},
+		{"DELETE FROM daily_flow WHERE day<?", now.AddDate(0, 0, -90).Format("2006-01-02")},
+		{"DELETE FROM monthly_flow WHERE month<?", now.AddDate(-2, 0, 0).Format("2006-01")},
+		{"DELETE FROM monthly WHERE month<?", now.AddDate(-2, 0, 0).Format("2006-01")},
+		{"DELETE FROM billing_usage WHERE start<?", now.AddDate(-2, 0, 0).Unix()},
+	} {
+		if _, err = tx.Exec(q.sql, q.cutoff); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	// Drain the incremental-vacuum result so SQLite completes every page move.
+	rows, err := s.Query("PRAGMA incremental_vacuum(2048)")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	_, err = s.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+	return err
 }

@@ -778,7 +778,7 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request, u store.User, path s
 		reply(w, 200, map[string]bool{"ok": true})
 	case "settings":
 		if r.Method == "GET" {
-			reply(w, 200, map[string]any{"sample_seconds": a.DB.Setting("sample_seconds", 2), "retention_days": a.DB.Setting("retention_days", 30), "show_raw_tag": a.DB.Setting("show_raw_tag", 0) == 1, "default_node_name": a.DB.DefaultName(), "show_expiry": a.DB.Setting("show_expiry", 0) == 1, "show_quota": a.DB.Setting("show_quota", 1) == 1})
+			reply(w, 200, map[string]any{"sample_seconds": a.DB.Setting("sample_seconds", 15), "retention_days": a.DB.Setting("retention_days", 7), "show_raw_tag": a.DB.Setting("show_raw_tag", 0) == 1, "default_node_name": a.DB.DefaultName(), "show_expiry": a.DB.Setting("show_expiry", 0) == 1, "show_quota": a.DB.Setting("show_quota", 1) == 1})
 			return
 		}
 		if r.Method != "PUT" {
@@ -984,25 +984,27 @@ func (a *App) report(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500)
 			return
 		}
-		_, e = tx.Exec("INSERT INTO monthly VALUES(?,?,?,?) ON CONFLICT(server,tag,month) DO UPDATE SET used=monthly.used+excluded.used", v.ServerID, t.Name, time.Unix(v.At, 0).UTC().Format("2006-01"), du+dd)
-		if e != nil {
-			fail(w, 500)
-			return
-		}
-		var day int
-		var zone string
-		if err := tx.QueryRow("SELECT m.billing_day,m.timezone FROM node_metadata m JOIN nodes n ON n.id=m.node_id WHERE n.server=? AND n.tag=?", v.ServerID, t.Name).Scan(&day, &zone); err == nil && (day != 1 || zone != "UTC") {
-			start := store.BillingStart(time.Unix(v.At, 0), day, zone).Unix()
-			if _, e = tx.Exec("INSERT INTO billing_usage VALUES(?,?,?,?) ON CONFLICT(server,tag,start) DO UPDATE SET used=used+excluded.used", v.ServerID, t.Name, start, du+dd); e != nil {
-				fail(w, 500)
-				return
-			}
-		}
-		for _, period := range []struct{ table, format string }{{"daily_flow", "2006-01-02"}, {"monthly_flow", "2006-01"}} {
-			_, e = tx.Exec("INSERT INTO "+period.table+" VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET upload=upload+excluded.upload,download=download+excluded.download", v.ServerID, t.Name, time.Unix(v.At, 0).UTC().Format(period.format), du, dd)
+		if du != 0 || dd != 0 {
+			_, e = tx.Exec("INSERT INTO monthly VALUES(?,?,?,?) ON CONFLICT(server,tag,month) DO UPDATE SET used=monthly.used+excluded.used", v.ServerID, t.Name, time.Unix(v.At, 0).UTC().Format("2006-01"), du+dd)
 			if e != nil {
 				fail(w, 500)
 				return
+			}
+			var day int
+			var zone string
+			if err := tx.QueryRow("SELECT m.billing_day,m.timezone FROM node_metadata m JOIN nodes n ON n.id=m.node_id WHERE n.server=? AND n.tag=?", v.ServerID, t.Name).Scan(&day, &zone); err == nil && (day != 1 || zone != "UTC") {
+				start := store.BillingStart(time.Unix(v.At, 0), day, zone).Unix()
+				if _, e = tx.Exec("INSERT INTO billing_usage VALUES(?,?,?,?) ON CONFLICT(server,tag,start) DO UPDATE SET used=used+excluded.used", v.ServerID, t.Name, start, du+dd); e != nil {
+					fail(w, 500)
+					return
+				}
+			}
+			for _, period := range []struct{ table, format string }{{"daily_flow", "2006-01-02"}, {"monthly_flow", "2006-01"}} {
+				_, e = tx.Exec("INSERT INTO "+period.table+" VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET upload=upload+excluded.upload,download=download+excluded.download", v.ServerID, t.Name, time.Unix(v.At, 0).UTC().Format(period.format), du, dd)
+				if e != nil {
+					fail(w, 500)
+					return
+				}
 			}
 		}
 		up, down := 0., 0.
@@ -1012,10 +1014,12 @@ func (a *App) report(w http.ResponseWriter, r *http.Request) {
 		if t.Down != nil {
 			down = *t.Down
 		}
-		_, e = tx.Exec("INSERT INTO history VALUES(?,?,?,?,?,?,?) ON CONFLICT(server,tag,minute) DO UPDATE SET up=excluded.up,down=excluded.down,upload=history.upload+excluded.upload,download=history.download+excluded.download", v.ServerID, t.Name, v.At/60, up, down, du, dd)
-		if e != nil {
-			fail(w, 500)
-			return
+		if du != 0 || dd != 0 {
+			_, e = tx.Exec("INSERT INTO history VALUES(?,?,?,?,?,?,?) ON CONFLICT(server,tag,minute) DO UPDATE SET up=excluded.up,down=excluded.down,upload=history.upload+excluded.upload,download=history.download+excluded.download", v.ServerID, t.Name, (v.At/300)*5, up, down, du, dd)
+			if e != nil {
+				fail(w, 500)
+				return
+			}
 		}
 		t.Upload = new(int64)
 		*t.Upload = tu + du
@@ -1032,5 +1036,5 @@ func (a *App) report(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500)
 		return
 	}
-	reply(w, 200, map[string]int{"sample_seconds": a.DB.Setting("sample_seconds", 2)})
+	reply(w, 200, map[string]int{"sample_seconds": a.DB.Setting("sample_seconds", 15)})
 }

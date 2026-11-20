@@ -144,7 +144,9 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				db.Cleanup()
+				if err := db.Cleanup(); err != nil {
+					log.Printf("database cleanup failed: %v", err)
+				}
 			}
 		}
 	}()
