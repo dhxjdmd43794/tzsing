@@ -13,19 +13,21 @@ import (
 // UUIDCandidate never edits a file or starts a process. The controller validates
 // its candidate and binds it to a short-lived, single-use application plan.
 type UUIDNodeRequest struct {
-	IPv6          *bool  `json:"ipv6,omitempty"`
-	AuthName      string `json:"auth_name,omitempty"`
-	Inbound       string `json:"inbound"`
-	Name          string `json:"name"`
-	UUID          string `json:"uuid,omitempty"`
-	Outbound      string `json:"outbound,omitempty"`
-	Quota         int64  `json:"quota"`
-	UploadLimit   int64  `json:"upload_limit"`
-	DownloadLimit int64  `json:"download_limit"`
-	ExpiresAt     int64  `json:"expires_at"`
-	BillingDay    int    `json:"billing_day"`
-	Timezone      string `json:"timezone"`
-	Enabled       bool   `json:"enabled"`
+	IPv6            *bool                `json:"ipv6,omitempty"`
+	AuthName        string               `json:"auth_name,omitempty"`
+	Inbound         string               `json:"inbound"`
+	Name            string               `json:"name"`
+	UUID            string               `json:"uuid,omitempty"`
+	Outbound        string               `json:"outbound,omitempty"`
+	NewOutbound     *OutboundNodeRequest `json:"new_outbound,omitempty"`
+	NewOutboundName string               `json:"new_outbound_name,omitempty"`
+	Quota           int64                `json:"quota"`
+	UploadLimit     int64                `json:"upload_limit"`
+	DownloadLimit   int64                `json:"download_limit"`
+	ExpiresAt       int64                `json:"expires_at"`
+	BillingDay      int                  `json:"billing_day"`
+	Timezone        string               `json:"timezone"`
+	Enabled         bool                 `json:"enabled"`
 }
 
 func NewUUID() (string, error) {
@@ -75,8 +77,13 @@ func UUIDCatalog(raw []byte) map[string]any {
 	for _, v := range array(config["outbounds"]) {
 		o := object(v)
 		kind, _ := model.OutboundType(text(o["type"]))
-		if kind == "actual" || text(o["type"]) == "selector" || text(o["type"]) == "urltest" {
-			outs = append(outs, map[string]string{"tag": text(o["tag"]), "type": text(o["type"])})
+		if kind == "actual" {
+			outs = append(outs, map[string]any{
+				"tag":    text(o["tag"]),
+				"type":   text(o["type"]),
+				"server": text(o["server"]),
+				"port":   o["server_port"],
+			})
 		}
 	}
 	return map[string]any{"inbounds": ins, "outbounds": outs, "capabilities": UUIDCapabilities(), "apply": false, "bandwidth": false, "quota_enforced": false, "expiry_enforced": false, "reason": "生产写入关闭：配置生效会中断连接，且可能存在外部配置写入者。可校验候选，不能保存到生产。"}
@@ -146,21 +153,49 @@ func UUIDCandidate(raw []byte, req UUIDNodeRequest) ([]byte, map[string]any, err
 			break
 		}
 	}
-	selected := req.Outbound
+	selected := strings.TrimSpace(req.Outbound)
+	createdOutboundTag := ""
+	if req.NewOutbound != nil {
+		var builtOut map[string]any
+		newCandidate, outObj, err := outboundCandidate(configBytes(config), *req.NewOutbound, "save")
+		if err != nil {
+			return nil, nil, err
+		}
+		config = candidateMap(newCandidate)
+		builtOut = outObj
+		selected = text(builtOut["tag"])
+		createdOutboundTag = selected
+		// Re-fetch in & route pointers from updated config map!
+		in = findInbound(config, req.Inbound)
+		route = object(config["route"])
+		rules = array(route["rules"])
+		pos = len(rules)
+		for i, v := range rules {
+			r := object(v)
+			if text(r["action"]) == "reject" && len(r) == 2 && string(canonical(r["inbound"])) == string(canonical([]string{req.Inbound})) {
+				pos = i
+				break
+			}
+		}
+	}
 	if selected == "" && pos < len(rules) {
 		selected = text(route["final"])
 	}
 	if selected != "" {
-		found := false
+		var foundObj map[string]any
 		for _, v := range array(config["outbounds"]) {
 			o := object(v)
 			kind, _ := model.OutboundType(text(o["type"]))
-			if text(o["tag"]) == selected && (kind == "actual" || text(o["type"]) == "selector" || text(o["type"]) == "urltest") {
-				found = true
+			if text(o["tag"]) == selected && kind == "actual" {
+				foundObj = o
+				break
 			}
 		}
-		if !found {
-			return nil, nil, fmt.Errorf("必须选择已有实际出站")
+		if foundObj == nil {
+			return nil, nil, fmt.Errorf("必须选择直连或已有实际中转出站")
+		}
+		if text(foundObj["detour"]) != "" {
+			return nil, nil, fmt.Errorf("禁止中转套中转：所选出站包含嵌套 detour")
 		}
 		for _, v := range rules[:pos] {
 			r := object(v)
@@ -192,7 +227,11 @@ func UUIDCandidate(raw []byte, req UUIDNodeRequest) ([]byte, map[string]any, err
 	if stats["enabled"] == true {
 		stats["users"] = append(array(stats["users"]), authName)
 	}
-	return configBytes(config), map[string]any{"valid": true, "apply": false, "auth_id": model.UUIDAuthID(req.UUID), "name": strings.TrimSpace(req.Name), "shared_listener": true, "new_listeners": 0, "sni_shared": true, "authentication": "新增独立 UUID；凭据仅存在候选校验内存中", "routing": "原规则优先；新增身份精确匹配", "reason": "预览未写入；二次确认后校验、原子写入、重启及真实 UUID 路径验证"}, nil
+	res := map[string]any{"valid": true, "apply": false, "auth_id": model.UUIDAuthID(req.UUID), "name": strings.TrimSpace(req.Name), "outbound": selected, "shared_listener": true, "new_listeners": 0, "sni_shared": true, "authentication": "新增独立 UUID；凭据仅存在候选校验内存中", "routing": "单一路径绑定（直连或单中转出站）", "reason": "预览未写入；二次确认后校验、原子写入、重启及真实 UUID 路径验证"}
+	if createdOutboundTag != "" {
+		res["created_outbound_tag"] = createdOutboundTag
+	}
+	return configBytes(config), res, nil
 }
 
 func definitelyExcludes(rule map[string]any, inbound, user string) bool {

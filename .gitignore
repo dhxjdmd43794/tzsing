@@ -26,3 +26,6 @@ compose.production.yaml
 *-ACCEPTANCE*.md
 ACCEPTANCE.md
 HTTPS-MAINTENANCE-*.md
+compose.override.yaml
+.deployed-commit
+*.tar.gz

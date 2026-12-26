@@ -81,8 +81,12 @@ type serviceRequest struct {
 	AuthName     string               `json:"auth_name,omitempty"`
 	RealitySNI   string               `json:"reality_sni,omitempty"`
 	ExpectedIP   string               `json:"expected_ip,omitempty"`
-	OutboundNode *OutboundNodeRequest `json:"outbound_node,omitempty"`
-	Policy       *policy.Limit        `json:"policy,omitempty"`
+	OutboundNode    *OutboundNodeRequest `json:"outbound_node,omitempty"`
+	NewOutbound     *OutboundNodeRequest `json:"new_outbound,omitempty"`
+	DefaultProtocol string               `json:"default_protocol,omitempty"`
+	Retry           bool                 `json:"retry,omitempty"`
+	BinaryMode      bool                 `json:"binary_mode,omitempty"`
+	Policy          *policy.Limit        `json:"policy,omitempty"`
 	Outbound     string               `json:"outbound,omitempty"`
 	RouteVersion string               `json:"route_version,omitempty"`
 	Node         *UUIDNodeRequest     `json:"node,omitempty"`
@@ -531,6 +535,105 @@ func (c *Controller) apply(p plan) error {
 	c.audit("applied", p.Tag)
 	return nil
 }
+
+// applyDeferred validates, backs up, and atomically writes the candidate sing-box config
+// synchronously, then returns a reloadFn that restarts/reloads sing-box AFTER the HTTP 200
+// response has been flushed to the client. This prevents proxy-connected clients (e.g. mobile
+// Safari routed through sing-box) from hitting "Load failed" due to mid-response disconnect.
+func (c *Controller) applyDeferred(p plan) (func(), error) {
+	if c.Hooks != nil {
+		return nil, c.apply(p)
+	}
+	if e := configWriterConflict("/proc", c.Config.Config); e != nil {
+		return nil, e
+	}
+	c.audit("apply_started", p.Tag)
+	raw, e := os.ReadFile(c.Config.Config)
+	if e != nil {
+		return nil, e
+	}
+	if digest(raw) != p.Hash {
+		return nil, ErrScope
+	}
+	if !json.Valid(raw) {
+		return nil, errors.New("配置必须为严格 JSON；JSONC 注释不支持，原文件未修改")
+	}
+	p.Candidate, e = formatConfig(p.Candidate)
+	if e != nil {
+		return nil, e
+	}
+	if e = c.check(raw); e != nil {
+		return nil, errors.New("原配置无法验证，不能保证安全回滚")
+	}
+	if e = c.check(p.Candidate); e != nil {
+		return nil, e
+	}
+	var candidate, original map[string]any
+	decodeConfigMap(p.Candidate, &candidate)
+	decodeConfigMap(raw, &original)
+	journals, e := c.journals()
+	if e != nil {
+		return nil, e
+	}
+	oldJournals := map[string]Snapshot{}
+	for k, v := range journals {
+		oldJournals[k] = v
+	}
+	before := transaction{Hash: digest(raw), After: digest(p.Candidate), Before: raw, Journals: oldJournals}
+	backup := filepath.Join(c.Config.State, "backup-"+time.Now().UTC().Format("20060102T150405.000000000")+"-"+before.Hash[:12]+".json")
+	if e = atomicFile(backup, raw, 0600); e != nil {
+		return nil, e
+	}
+	txPath := filepath.Join(c.Config.State, "transaction.json")
+	if e = atomicFile(txPath, canonical(before), 0600); e != nil {
+		return nil, e
+	}
+	latest, e := os.ReadFile(c.Config.Config)
+	if e != nil || digest(latest) != p.Hash {
+		os.Remove(txPath)
+		return nil, ErrScope
+	}
+	stat, e := os.Stat(c.Config.Config)
+	if e != nil {
+		return nil, e
+	}
+	perm := stat.Mode().Perm()
+	if e = atomicFile(c.Config.Config, p.Candidate, perm); e != nil {
+		os.Remove(txPath)
+		return nil, e
+	}
+	for key, snapshot := range journals {
+		if snapshot.BaselineHash == snapshotBaseline(original, snapshot) {
+			snapshot.BaselineHash = snapshotBaseline(candidate, snapshot)
+			journals[key] = snapshot
+		}
+	}
+	_ = atomicFile(filepath.Join(c.Config.State, "snapshots.json"), canonical(journals), 0600)
+	c.audit("applied_deferred", p.Tag)
+
+	candCopy := append([]byte(nil), p.Candidate...)
+	rawCopy := append([]byte(nil), raw...)
+	tagCopy := p.Tag
+	reloadFn := func() {
+		time.Sleep(300 * time.Millisecond)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := c.activate(); err != nil || c.healthy(candidate) != nil {
+			current, readErr := os.ReadFile(c.Config.Config)
+			if readErr == nil && digest(current) == digest(candCopy) {
+				_ = atomicFile(c.Config.Config, rawCopy, perm)
+				_ = c.activate()
+				_ = atomicFile(filepath.Join(c.Config.State, "snapshots.json"), canonical(oldJournals), 0600)
+				c.audit("deferred_rolled_back", tagCopy)
+			}
+			os.Remove(txPath)
+			return
+		}
+		os.Remove(txPath)
+		c.audit("deferred_reloaded", tagCopy)
+	}
+	return reloadFn, nil
+}
 func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -655,7 +758,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.sbbotRequest(w, r, v, raw, writeEnabled)
 		return
 	}
-	if r.URL.Path == "/outbound-catalog" || r.URL.Path == "/outbound-preview" || r.URL.Path == "/outbound-apply" || r.URL.Path == "/outbound-test" {
+	if r.URL.Path == "/outbound-catalog" || r.URL.Path == "/outbound-preview" || r.URL.Path == "/outbound-apply" || r.URL.Path == "/outbound-test" || r.URL.Path == "/parse-link" || r.URL.Path == "/outbound-test-inline" || r.URL.Path == "/outbound-cascade-apply" || r.URL.Path == "/normalize-routes-preview" || r.URL.Path == "/normalize-routes-apply" {
 		c.outboundNodes(w, r, v, raw, writeEnabled)
 		return
 	}
@@ -711,6 +814,29 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			fail(422, err.Error())
 			return
+		}
+		if createdTag := text(summary["created_outbound_tag"]); createdTag != "" && c.Hooks == nil {
+			candMap := candidateMap(candidate)
+			if newOut := findOutbound(candMap, createdTag); newOut != nil && text(newOut["type"]) != "direct" {
+				pinned, perr := pinPublic(newOut)
+				if perr != nil {
+					fail(422, perr.Error())
+					return
+				}
+				for k := range newOut {
+					delete(newOut, k)
+				}
+				for k, val := range pinned {
+					newOut[k] = val
+				}
+				candidate = configBytes(candMap)
+				c.lastIP = ""
+				if perr := c.probeClient(pinned); perr != nil {
+					fail(422, "新建出站连通性检测失败："+perr.Error())
+					return
+				}
+				summary["created_outbound_ip"] = c.lastIP
+			}
 		}
 		if err = c.check(candidate); err != nil {
 			fail(422, err.Error())
@@ -951,6 +1077,47 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.Snapshot = Snapshot{BaselineHash: baselineHash(candidateMap(p.Candidate))}
 			}
 			preview = map[string]any{"operation": v.Action}
+		} else if v.AuthID != "" && (v.BinaryMode || v.NewOutbound != nil) {
+			var builtOut map[string]any
+			targetOutTag := strings.TrimSpace(v.Outbound)
+			if v.NewOutbound != nil {
+				_, outObj, err := outboundCandidate(raw, *v.NewOutbound, "save")
+				if err != nil {
+					fail(422, err.Error())
+					return
+				}
+				if text(outObj["type"]) != "direct" && c.Hooks == nil {
+					pinned, perr := pinPublic(outObj)
+					if perr != nil {
+						fail(422, perr.Error())
+						return
+					}
+					outObj = pinned
+					c.lastIP = ""
+					if perr := c.probeClient(outObj); perr != nil {
+						fail(422, "新建出站连通性检测失败："+perr.Error())
+						return
+					}
+				}
+				builtOut = outObj
+				targetOutTag = text(outObj["tag"])
+				preview = map[string]any{"protocol": outObj["type"], "server": "新建出站：" + targetOutTag, "port": outObj["server_port"], "created_outbound_tag": targetOutTag, "ip": c.lastIP}
+			} else {
+				if targetOutTag == "" {
+					targetOutTag = "direct"
+				}
+				targetObj := findOutbound(config, targetOutTag)
+				if targetObj == nil {
+					fail(422, "请选择直连或已有实际中转出站")
+					return
+				}
+				preview = map[string]any{"protocol": targetObj["type"], "server": "已有出站：" + targetOutTag, "port": targetObj["server_port"]}
+			}
+			p.Action = "binary-rebind"
+			p.Candidate, e = RebindIdentityBinary(raw, v.Tag, v.AuthID, targetOutTag, builtOut)
+			if builtOut != nil {
+				p.Snapshot = Snapshot{Outbound: builtOut}
+			}
 		} else {
 			var o map[string]any
 			if v.Outbound != "" {

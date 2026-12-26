@@ -16,11 +16,15 @@ import (
 // OutboundNodeRequest is accepted only across the authenticated Unix socket.
 // No response ever contains the submitted link or proxy credentials.
 type OutboundNodeRequest struct {
-	NewTag    string         `json:"new_tag,omitempty"`
-	CreateTag string         `json:"create_tag,omitempty"`
-	Tag       string         `json:"tag"`
-	Link      string         `json:"link"`
-	Config    map[string]any `json:"config"`
+	NewTag          string         `json:"new_tag,omitempty"`
+	CreateTag       string         `json:"create_tag,omitempty"`
+	Tag             string         `json:"tag"`
+	Link            string         `json:"link"`
+	DefaultProtocol string         `json:"default_protocol,omitempty"`
+	Config          map[string]any `json:"config"`
+	Tags            []string       `json:"tags,omitempty"`
+	Strategy        string         `json:"strategy,omitempty"`
+	MigrateTo       string         `json:"migrate_to,omitempty"`
 }
 
 func outboundRefs(config map[string]any, tag string) []string {
@@ -193,11 +197,11 @@ func outboundCandidate(raw []byte, v OutboundNodeRequest, action string) ([]byte
 		if v.Config != nil {
 			return nil, nil, ErrLink
 		}
-		l, e := Parse(v.Link)
+		l, _, e := ParseFlexible(v.Link, v.DefaultProtocol)
 		if e != nil {
 			return nil, nil, e
 		}
-		out, e = l.Outbound(tag)
+		out, e = l.OutboundFlexible(tag)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -262,17 +266,96 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 		json.NewEncoder(w).Encode(v)
 	}
 	config := candidateMap(raw)
+	if r.URL.Path == "/parse-link" {
+		prev, err := ParseLinkPreviewForConfig(raw, v.Link, v.DefaultProtocol, v.Tag)
+		if err != nil {
+			fail(422, err.Error())
+			return
+		}
+		send(map[string]any{"preview": prev})
+		return
+	}
+	if r.URL.Path == "/outbound-test-inline" {
+		if v.OutboundNode == nil {
+			fail(400, "缺少待检测出站配置")
+			return
+		}
+		reqNode := *v.OutboundNode
+		reqNode.Tag = ""
+		if reqNode.CreateTag == "" {
+			reqNode.CreateTag = "probe-inline-tmp"
+		}
+		_, out, e := outboundCandidate(raw, reqNode, "save")
+		if e != nil || out == nil {
+			if e == nil {
+				e = ErrLink
+			}
+			fail(422, e.Error())
+			return
+		}
+		if text(out["type"]) != "direct" && c.Hooks == nil {
+			pinned, err := pinPublic(out)
+			if err != nil {
+				fail(422, err.Error())
+				return
+			}
+			out = pinned
+		}
+		var probeErr error
+		var elapsed int64
+		attempts := 1
+		if v.Retry {
+			attempts = 2
+		}
+		for i := 0; i < attempts; i++ {
+			c.lastIP = ""
+			t0 := time.Now()
+			probeErr = c.probeClient(out)
+			elapsed = time.Since(t0).Milliseconds()
+			if probeErr == nil {
+				break
+			}
+		}
+		if probeErr != nil {
+			fail(422, probeErr.Error())
+			return
+		}
+		send(map[string]any{"ok": true, "ip": c.lastIP, "latency_ms": elapsed, "at": time.Now().Unix()})
+		return
+	}
 	if r.URL.Path == "/outbound-catalog" {
+		health := AnalyzeRouteHealth(config)
 		items := []any{}
 		for _, x := range array(config["outbounds"]) {
 			o := object(x)
 			kind, _ := model.OutboundType(text(o["type"]))
-			if kind != "actual" && text(o["type"]) != "selector" && text(o["type"]) != "urltest" {
+			if kind != "actual" {
 				continue
 			}
-			items = append(items, map[string]any{"tag": text(o["tag"]), "protocol": text(o["type"]), "method": text(o["method"]), "server": text(o["server"]), "port": o["server_port"], "tls": object(o["tls"])["enabled"] == true, "credentials_present": text(o["password"]) != "" || text(o["uuid"]) != "", "references": outboundRefs(config, text(o["tag"]))})
+			tag := text(o["tag"])
+			bindings := health.OutboundBindings[tag]
+			if bindings == nil {
+				bindings = []InboundBindingInfo{}
+			}
+			items = append(items, map[string]any{
+				"tag":                 tag,
+				"protocol":            text(o["type"]),
+				"method":              text(o["method"]),
+				"server":              text(o["server"]),
+				"port":                o["server_port"],
+				"tls":                 object(o["tls"])["enabled"] == true,
+				"credentials_present": text(o["password"]) != "" || text(o["uuid"]) != "",
+				"references":          outboundRefs(config, tag),
+				"inbound_bindings":    bindings,
+				"detour":              text(o["detour"]),
+			})
 		}
-		send(map[string]any{"items": items, "writable": writeEnabled, "mappings": outboundMappings(config)})
+		send(map[string]any{
+			"items":        items,
+			"writable":     writeEnabled,
+			"mappings":     outboundMappings(config),
+			"route_health": health,
+		})
 		return
 	}
 	if r.URL.Path == "/outbound-test" {
@@ -281,9 +364,23 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 			fail(404, "出站不存在")
 			return
 		}
-		c.lastIP = ""
-		if e := c.probe(o); e != nil {
-			fail(422, e.Error())
+		attempts := 1
+		if v.Retry {
+			attempts = 2
+		}
+		var probeErr error
+		var elapsed int64
+		for i := 0; i < attempts; i++ {
+			c.lastIP = ""
+			t0 := time.Now()
+			probeErr = c.probe(o)
+			elapsed = time.Since(t0).Milliseconds()
+			if probeErr == nil {
+				break
+			}
+		}
+		if probeErr != nil {
+			fail(422, probeErr.Error())
 			return
 		}
 		latest, err := os.ReadFile(c.Config.Config)
@@ -291,11 +388,97 @@ func (c *Controller) outboundNodes(w http.ResponseWriter, r *http.Request, v ser
 			fail(409, "检测期间出站配置发生变化，请重新检测")
 			return
 		}
-		send(map[string]any{"ok": true, "ip": c.lastIP, "at": time.Now().Unix()})
+		send(map[string]any{"ok": true, "ip": c.lastIP, "latency_ms": elapsed, "at": time.Now().Unix()})
 		return
 	}
 	if !writeEnabled {
 		fail(503, "生产写入未启用；未保存")
+		return
+	}
+	if r.URL.Path == "/normalize-routes-preview" {
+		candidate, rep, err := NormalizeRoutes(raw)
+		if err != nil {
+			fail(422, err.Error())
+			return
+		}
+		if err = c.check(candidate); err != nil {
+			fail(422, err.Error())
+			return
+		}
+		send(rep)
+		return
+	}
+	if r.URL.Path == "/normalize-routes-apply" {
+		candidate, rep, err := NormalizeRoutes(raw)
+		if err != nil {
+			fail(422, err.Error())
+			return
+		}
+		if rep["changed"] != true {
+			rep["ok"] = true
+			send(rep)
+			return
+		}
+		if err = c.check(candidate); err != nil {
+			fail(422, err.Error())
+			return
+		}
+		p := plan{Base: append([]byte(nil), raw...), Hash: digest(raw), Tag: "normalize-routes", Action: "normalize-routes", Candidate: candidate, Expires: time.Now().Add(2 * time.Minute)}
+		reloadFn, err := c.applyDeferred(p)
+		if err != nil {
+			fail(409, err.Error())
+			return
+		}
+		rep["ok"] = true
+		rep["reloading"] = reloadFn != nil
+		send(rep)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if reloadFn != nil {
+			go reloadFn()
+		}
+		return
+	}
+	if r.URL.Path == "/outbound-cascade-apply" {
+		if v.OutboundNode == nil {
+			fail(400, "缺少删除参数")
+			return
+		}
+		tags := v.OutboundNode.Tags
+		if len(tags) == 0 && v.OutboundNode.Tag != "" {
+			tags = []string{v.OutboundNode.Tag}
+		}
+		candidate, rep, err := DeleteOutboundsCascade(raw, tags, v.OutboundNode.Strategy, v.OutboundNode.MigrateTo)
+		if err != nil {
+			fail(422, err.Error())
+			return
+		}
+		if rep["changed"] != true {
+			rep["ok"] = true
+			rep["reloading"] = false
+			send(rep)
+			return
+		}
+		if err = c.check(candidate); err != nil {
+			fail(422, err.Error())
+			return
+		}
+		p := plan{Base: append([]byte(nil), raw...), Hash: digest(raw), Tag: strings.Join(tags, ","), Action: "outbound-cascade-delete", Candidate: candidate, Expires: time.Now().Add(2 * time.Minute)}
+		reloadFn, err := c.applyDeferred(p)
+		if err != nil {
+			fail(409, err.Error())
+			return
+		}
+		rep["ok"] = true
+		rep["reloading"] = reloadFn != nil
+		send(rep)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if reloadFn != nil {
+			go reloadFn()
+		}
 		return
 	}
 	if r.URL.Path == "/outbound-preview" {

@@ -54,6 +54,9 @@ type App struct {
 	controlNonces  map[string]controlNonce
 	uuidJobs       map[string]bool
 	uuidMu         sync.Mutex
+	geo            *geoipResolver
+	sshJobs        map[string]*sshDeployJob
+	batchJobs      map[string]*outboundBatchJob
 	dummy          string
 }
 
@@ -211,9 +214,61 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.history(w, r, u)
 		return
 	}
-	// Outcome queries remain available while the mutation holds routeMu.
+	// Outcome & status polling endpoints never block behind routeMu.
+	if path == "/api/topology" {
+		a.topologyAPI(w, r, u)
+		return
+	}
 	if path == "/api/control/transaction" && r.Method == "GET" {
 		a.configOperationStatus(w, r, u, r.URL.Query().Get("id"))
+		return
+	}
+	if path == "/api/admin/outbounds/batch-status" && r.Method == "GET" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.outboundBatchStatusAPI(w, r)
+		return
+	}
+	if path == "/api/admin/servers/ssh-job" && r.Method == "GET" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.sshJobAPI(w, r)
+		return
+	}
+	if path == "/api/admin/servers/ssh-test" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.sshTestAPI(w, r, u)
+		return
+	}
+	if path == "/api/admin/servers/ssh-deploy" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.sshDeployAPI(w, r, u)
+		return
+	}
+	if path == "/api/admin/servers/ssh-redeploy" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.sshRedeployAPI(w, r, u)
+		return
+	}
+	if path == "/api/admin/servers/ssh-uninstall" {
+		if u.Role != "admin" {
+			fail(w, 403)
+			return
+		}
+		a.sshUninstallAPI(w, r, u)
 		return
 	}
 	// Serialize configuration mutations with grants and revocations. Snapshots
@@ -697,16 +752,30 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request, u store.User, path s
 		reply(w, 200, map[string]bool{"ok": true})
 	case "servers":
 		if r.Method == "GET" {
-			rows, e := a.DB.Query("SELECT id,name,enabled FROM servers ORDER BY id")
+			sshConfigs, _ := a.DB.ListServerSSHConfigs()
+			rows, e := a.DB.Query("SELECT id,name,enabled,seen FROM servers ORDER BY id")
 			if e != nil {
 				fail(w, 500)
 				return
 			}
-			out := []store.Server{}
+			nowSec := time.Now().Unix()
+			out := []map[string]any{}
 			for rows.Next() {
 				var s store.Server
-				rows.Scan(&s.ID, &s.Name, &s.Enabled)
-				out = append(out, s)
+				var seen int64
+				rows.Scan(&s.ID, &s.Name, &s.Enabled, &seen)
+				row := map[string]any{
+					"id":      s.ID,
+					"name":    s.Name,
+					"enabled": s.Enabled,
+					"seen":    seen,
+					"online":  seen > 0 && nowSec-seen <= 45,
+					"local":   s.ID == a.ControlServer,
+				}
+				if sc, ok := sshConfigs[s.ID]; ok {
+					row["ssh"] = sc
+				}
+				out = append(out, row)
 			}
 			rows.Close()
 			reply(w, 200, out)

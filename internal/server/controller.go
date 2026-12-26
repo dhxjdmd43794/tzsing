@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"tzsingbox/internal/auth"
+	"tzsingbox/internal/control"
 	"tzsingbox/internal/model"
 	"tzsingbox/internal/store"
 )
@@ -75,15 +76,18 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		return
 	}
 	var v struct {
-		AuthName    string `json:"auth_name,omitempty"`
-		Family      string `json:"family,omitempty"`
-		EditVersion string `json:"edit_version"`
-		Node        string `json:"node_id"`
-		Outbound    string `json:"outbound"`
-		Link        string `json:"link"`
-		Nonce       string `json:"nonce"`
-		Action      string `json:"action"`
-		Profile     string `json:"profile"`
+		AuthName        string                       `json:"auth_name,omitempty"`
+		Family          string                       `json:"family,omitempty"`
+		EditVersion     string                       `json:"edit_version"`
+		Node            string                       `json:"node_id"`
+		Outbound        string                       `json:"outbound"`
+		BinaryMode      bool                         `json:"binary_mode,omitempty"`
+		NewOutbound     *control.OutboundNodeRequest `json:"new_outbound,omitempty"`
+		NewOutboundName string                       `json:"new_outbound_name,omitempty"`
+		Link            string                       `json:"link"`
+		Nonce           string                       `json:"nonce"`
+		Action          string                       `json:"action"`
+		Profile         string                       `json:"profile"`
 	}
 	if path == "status" && r.Method == "GET" {
 		v.Node = r.URL.Query().Get("node_id")
@@ -148,7 +152,7 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		a.controlNonces[auth.Digest(token)] = controlNonce{Session: auth.Digest(cookie.Value), User: fresh.ID, Node: v.Node, Expires: time.Now().Add(2 * time.Minute), Plan: plan, Action: action, OutboundID: v.Outbound}
 		return token
 	}
-	payload := map[string]string{"tag": tag}
+	payload := map[string]any{"tag": tag}
 	if v.EditVersion != "" {
 		payload["hash"] = v.EditVersion
 	}
@@ -163,6 +167,7 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 			}
 			if fresh.Role == "admin" {
 				a.nameOutboundChoices(out["outbounds"])
+				a.enrichOutboundChoicesWithHealth(out["outbounds"])
 			}
 			if fresh.Role != "admin" && actions["change"] {
 				items, err := a.selectableOutbounds(r.Context(), fresh, v.Node)
@@ -242,7 +247,17 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		}
 		payload["link"] = v.Link
 		if fresh.Role == "admin" {
+			if v.BinaryMode && strings.TrimSpace(v.Outbound) == "direct" {
+				v.NewOutbound = nil
+				v.NewOutboundName = ""
+			}
 			payload["outbound"] = v.Outbound
+			if v.BinaryMode {
+				payload["binary_mode"] = true
+			}
+			if v.NewOutbound != nil {
+				payload["new_outbound"] = v.NewOutbound
+			}
 		}
 		if v.Action != "" {
 			if fresh.Role != "admin" || (v.Action != "enable" && v.Action != "disable" && v.Action != "delete" && v.Action != "auth-name") {
@@ -297,11 +312,20 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 		}
 	}
 	if path == "apply" || path == "restore" {
-		if e = a.saveConfigOperation(v.Nonce, fresh, "apply", v.Node, "", payload, path == "restore" || fresh.Role == "admin"); e != nil {
+		strPayload := map[string]string{}
+		for k, val := range payload {
+			if s, ok := val.(string); ok {
+				strPayload[k] = s
+			}
+		}
+		if e = a.saveConfigOperation(v.Nonce, fresh, "apply", v.Node, "", strPayload, path == "restore" || fresh.Role == "admin"); e != nil {
 			fail(w, 500)
 			return
 		}
 		a.runConfigOperation(auth.Digest(v.Nonce))
+		if n.NewOutboundTag != "" && n.NewOutboundName != "" {
+			_, _ = a.DB.Exec("INSERT INTO nodes(id,server,tag,name) VALUES(?,?,?,?) ON CONFLICT(server,tag) DO UPDATE SET name=excluded.name", auth.Random(), a.ControlServer, n.NewOutboundTag, n.NewOutboundName)
+		}
 		a.configOperationStatus(w, r, fresh, v.Nonce)
 		return
 	}
@@ -318,7 +342,19 @@ func (a *App) controlAPI(w http.ResponseWriter, r *http.Request, u store.User, p
 			fail(w, 502)
 			return
 		}
-		out["nonce"] = issue(plan, permission)
+		tok := issue(plan, permission)
+		if prevMap, ok := out["preview"].(map[string]any); ok {
+			if ctag, ok := prevMap["created_outbound_tag"].(string); ok && ctag != "" && strings.TrimSpace(v.NewOutboundName) != "" {
+				a.mu.Lock()
+				if cn, exists := a.controlNonces[auth.Digest(tok)]; exists {
+					cn.NewOutboundTag = ctag
+					cn.NewOutboundName = strings.TrimSpace(v.NewOutboundName)
+					a.controlNonces[auth.Digest(tok)] = cn
+				}
+				a.mu.Unlock()
+			}
+		}
+		out["nonce"] = tok
 	}
 	if path == "share" && status == 200 {
 		latest, _, err := a.DB.Session(cookie.Value)

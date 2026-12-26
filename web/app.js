@@ -7,12 +7,12 @@ function policyLabel(state){return ({enabled:'已启用',unlimited:'已启用',e
 function expiryText(t){if(!t.show_expiry||!t.expires_at)return '';const d=new Intl.DateTimeFormat('sv-SE',{timeZone:t.timezone||'UTC',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(t.expires_at*1000);return '到期时间：'+d+' · '+(t.timezone||'UTC')}
 function quotaText(t){if(!t.show_quota)return '';if(t.billable_used!=null)return '本月 '+bytes(t.billable_used)+' / '+(t.quota?bytes(t.quota)+' · 剩余 '+bytes(Math.max(0,t.quota-t.billable_used-(t.policy_reserved||0))):'不限');return '本月 '+bytes(t.month_used)+' · 已观测用量'}
 function message(s){UI.notify(s)}
-async function api(path,method='GET',body,options={}){const res=await fetch(prefix+'/api/'+path,{...options,method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body)});let data;try{data=await res.json()}catch{if(res.ok)throw Error('无效服务响应');data={}};if(!res.ok){if(res.status===401&&path!=='login'&&!options.signal?.aborted){if(me)sessionExpired();else loggedOut()}const e=Error(typeof data.error==='string'&&!['Unauthorized','Forbidden','Bad Request','Internal Server Error'].includes(data.error)?data.error:res.status===401?'账号、密码错误或登录已过期':res.status===403?'无访问权限':res.status>=500?'反向代理或服务暂不可用（'+res.status+'）':res.status===429?'请求过于频繁，请稍后重试':'操作失败（'+res.status+'）');e.status=res.status;throw e};return data}
-function loggedOut(){ConfigTransactions.pause();UUIDEditor.pause();$('#login-status').hidden=true;UI.invalidate();NodeControl.invalidate();UUIDEditor.clear();OutboundNodes.clear();me=null;csrf='';connection.stop();$('#login').hidden=false;document.querySelector('footer').hidden=true;$('#dashboard').hidden=true;$('#logout').hidden=true;$$('[data-admin]').forEach(el=>el.hidden=true);text($('#connection'),'未登录');$('#servers').replaceChildren();$('#tags').replaceChildren();for(const r of rows.values()){cancelAnimationFrame(r.upload.frame);cancelAnimationFrame(r.download.frame);Charts.remove(r.spark)}for(const c of cards.values())removeServerCard(c);cards.clear();rows.clear();rangeCache.clear();views=[];points.length=0;adminRows.clear();$('#node-admin-list').replaceChildren();$('#server-token').textContent='';closeDetails();historyRows=[]}
+async function api(path,method='GET',body,options={}){let res;try{res=await fetch(prefix+'/api/'+path,{...options,method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body)})}catch(err){if(err?.name==='AbortError')throw err;throw Error('网络连接中断（若正在重载服务请稍候自动恢复），请刷新确认最新状态')}let data;try{data=await res.json()}catch{if(res.ok)throw Error('无效服务响应');data={}};if(!res.ok){if(res.status===401&&path!=='login'&&!options.signal?.aborted){if(me)sessionExpired();else loggedOut()}const e=Error(typeof data.error==='string'&&!['Unauthorized','Forbidden','Bad Request','Internal Server Error'].includes(data.error)?data.error:res.status===401?'账号、密码错误或登录已过期':res.status===403?'无访问权限':res.status>=500?'反向代理或服务暂不可用（'+res.status+'）':res.status===429?'请求过于频繁，请稍后重试':'操作失败（'+res.status+'）');e.status=res.status;throw e};return data}
+function loggedOut(){ConfigTransactions.pause();UUIDEditor.pause();GlobeView.close();$('#globe-page').hidden=true;$('#login-status').hidden=true;UI.invalidate();NodeControl.invalidate();UUIDEditor.clear();OutboundNodes.clear();me=null;csrf='';connection.stop();$('#login').hidden=false;document.querySelector('footer').hidden=true;$('#dashboard').hidden=true;$('#logout').hidden=true;$$('[data-admin]').forEach(el=>el.hidden=true);text($('#connection'),'未登录');$('#servers').replaceChildren();$('#tags').replaceChildren();for(const r of rows.values()){cancelAnimationFrame(r.upload.frame);cancelAnimationFrame(r.download.frame);Charts.remove(r.spark)}for(const c of cards.values())removeServerCard(c);cards.clear();rows.clear();rangeCache.clear();views=[];points.length=0;adminRows.clear();$('#node-admin-list').replaceChildren();closeDetails();historyRows=[]}
 function sessionExpired(){loggedOut();const hint=$('#login-status');text(hint,'登录已过期，请重新登录');hint.hidden=false;message('登录已过期，请重新登录')}
 const connection=MonitorConnection({session:signal=>api('me','GET',undefined,{signal}),onSession:d=>{if(!me)signedIn(d,false);else{csrf=d.csrf;me=d.user;operations=d.operations||{};ConfigTransactions.resume();UUIDEditor.resume();if(me.role!=='admin'){NodeControl.invalidate();UUIDEditor.clear()}}},onData:update,onState:s=>{text($('#connection'),s);$('#connection').dataset.state=s==='实时连接'?'online':'offline'},onExpired:sessionExpired});
 function connected(){connection.start(false)}
-function signedIn(d,connect=true){$('#login-status').hidden=true;me=d.user;operations=d.operations||{};csrf=d.csrf;$('#login-form').reset();$('#login').hidden=true;document.querySelector('footer').hidden=false;$('#dashboard').hidden=false;$('#logout').hidden=false;$$('[data-admin]').forEach(el=>el.hidden=me.role!=='admin');$('#admin').hidden=true;$('#overview').hidden=false;api('snapshot').then(update).catch(e=>message(e.message));ConfigTransactions.resume();UUIDEditor.resume();if(connect)connected()}
+function signedIn(d,connect=true){$('#login-status').hidden=true;me=d.user;operations=d.operations||{};csrf=d.csrf;$('#login-form').reset();$('#login').hidden=true;document.querySelector('footer').hidden=false;$('#dashboard').hidden=false;$('#logout').hidden=false;$$('[data-admin]').forEach(el=>el.hidden=me.role!=='admin');$('#admin').hidden=true;$('#globe-page').hidden=true;GlobeView.close();$('#overview').hidden=false;currentPage='overview';api('snapshot').then(update).catch(e=>message(e.message));ConfigTransactions.resume();UUIDEditor.resume();if(connect)connected()}
 $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target),b=e.target.querySelector('button');b.disabled=true;try{signedIn(await api('login','POST',Object.fromEntries(f)))}catch(e){message(e.message)}finally{b.disabled=false}});
 $('#logout').onclick=async()=>{closeMenu();connection.stop();try{await api('logout','POST',{})}catch(e){message(e.message)}loggedOut()};
 function currentDark(){return document.documentElement.dataset.theme==='dark'||(!document.documentElement.dataset.theme&&matchMedia('(prefers-color-scheme:dark)').matches)}
@@ -55,11 +55,44 @@ function updateServerCard(c,s){
  }
  text(c.metrics.memory.detail,bytes(h.memory_used)+' / '+bytes(h.memory_total));text(c.metrics.disk.detail,bytes(h.disk_used)+' / '+bytes(h.disk_total));text(c.metrics.network.detail,'仅本次会话真实采样');text(c.metrics.load.detail,h.load||NA);text(c.metrics.cpu.detail,live?'实时占用':'采样已过期');if(fresh)c.sample=at;
 }
+function primaryEgress(t){
+ if(t.egresses?.length){
+  const relay=t.egresses.find(p=>p.type&&p.type!=='direct');
+  return relay||t.egresses[0];
+ }
+ if(t.egress||t.egress_type){
+  return {tag:t.egress||'direct',name:t.egress_name||t.egress||'direct',type:t.egress_type||(t.egress==='direct'?'direct':'relay'),ip:t.ip};
+ }
+ return null;
+}
+function isRelayNode(t){const p=primaryEgress(t);return Boolean(p&&p.type!=='direct'&&p.tag!=='direct')}
+function formatBinaryRouteLabel(t){
+ const p=primaryEgress(t);
+ if(!p){return [t.category==='当前路径未知'?'路径待检测':t.category,countryName(t.ip),t.ip?.ipv4||t.ip?.ipv6].filter(Boolean).join(' · ')||'查看 IP 与流量详情'}
+ const ipObj=p.ip||t.ip;
+ const loc=countryName(ipObj);
+ const ipStr=ipObj?.ipv4||ipObj?.ipv6||'IP 待检测';
+ if(p.type==='direct'||p.tag==='direct'){
+  return ['直连',loc,ipStr].filter(Boolean).join(' · ');
+ }
+ return ['中转',p.name||p.tag,loc,ipStr].filter(Boolean).join(' · ');
+}
+function updateOverviewKPIs(data,up,down){
+ const host=$('#overview-kpis');if(!host)return;
+ const onlineSrv=data.filter(s=>s.online).length;
+ let totalNodes=0,relayNodes=0,monthBytes=0;
+ for(const s of data){for(const t of s.report?.tags||[]){if(t.identity!=='inbound'||!t.display_eligible)continue;totalNodes++;if(isRelayNode(t))relayNodes++;if(t.month_used)monthBytes+=t.month_used}}
+ host.innerHTML=`
+  <div class="kpi-tile"><span class="kpi-label"><i class="status-dot status-dot--${onlineSrv?'online':'offline'}"></i>在线服务器</span><strong class="kpi-val">${onlineSrv} / ${data.length}</strong><small class="muted">实时心跳纳管</small></div>
+  <div class="kpi-tile"><span class="kpi-label">入站节点</span><strong class="kpi-val">${totalNodes}</strong><small class="muted">中转 ${relayNodes} · 直连 ${Math.max(0,totalNodes-relayNodes)}</small></div>
+  <div class="kpi-tile"><span class="kpi-label">实时总速率</span><strong class="kpi-val kpi-val--rate">↑ ${rate(up)} · ↓ ${rate(down)}</strong><small class="muted">全部在线节点汇总</small></div>
+  <div class="kpi-tile"><span class="kpi-label">本月观测流量</span><strong class="kpi-val">${bytes(monthBytes)}</strong><small class="muted">按 UUID 聚合下界</small></div>`;
+}
 function update(data){
  syncAdminChoices(data);
  $('#loading').hidden=true;
  views=data;const liveCards=new Set(),liveRows=new Set();let up=0,down=0,available=false;
- const filter=$('#server-filter').value,query=$('#node-search').value.trim().toLocaleLowerCase();
+ const filter=$('#server-filter').value,routeFilter=$('#node-route-filter')?.value||'',query=$('#node-search').value.trim().toLocaleLowerCase();
  const suggestions=[];
  for(const s of data){
   liveCards.add(s.id);let c=cards.get(s.id);
@@ -79,17 +112,21 @@ function update(data){
    const measured=s.online&&t.accounting!=='unavailable'&&t.up!=null&&t.down!=null;
    if(!measured){r.series=[];r.sample=null;Charts.set(r.spark,[],'area',true)}
    else if(r.sample!==s.report.at){if(r.sample!=null&&s.report.at-r.sample>Math.max(10,(s.report.interval||2)*4))r.series=[];r.sample=s.report.at;r.series.push([s.report.at,t.up,t.down]);if(r.series.length>180)r.series.splice(0,r.series.length-180);Charts.set(r.spark,r.series,'area',true)}
-   r.t=t;r.s=s;r.el.hidden=Boolean((filter&&filter!==s.id)||(query&&!t.name.toLocaleLowerCase().includes(query)));
-   r.arrow.hidden=false;text(r.name,t.name);r.name.title=t.name;text(r.category,protocolName(t.type));r.category.title=t.category;text(r.status,['expired','quota_exceeded','disabled'].includes(t.policy_state)?policyLabel(t.policy_state):!s.online?'监控离线':t.active==null?'活跃未知':t.active>0?'连接 '+t.active:'空闲');r.status.dataset.state=s.online&&t.active>0?'online':'';r.status.title='当前真实连接数；清单中存在不代表启用状态已验证';
+   const ipLabel=formatBinaryRouteLabel(t);
+   const relay=isRelayNode(t);
+   const hay=[t.name,t.raw_tag,t.egress,t.egress_name,ipLabel,s.name].filter(Boolean).join(' ').toLocaleLowerCase();
+   r.t=t;r.s=s;r.el.hidden=Boolean((filter&&filter!==s.id)||(routeFilter==='direct'&&relay)||(routeFilter==='relay'&&!relay)||(query&&!hay.includes(query)));
+   r.arrow.hidden=false;text(r.name,t.name);r.name.title=t.name;text(r.category,protocolName(t.type));r.category.title=t.category;text(r.status,['expired','quota_exceeded','disabled'].includes(t.policy_state)?policyLabel(t.policy_state):!s.online?'监控离线':t.active==null?'活跃未知':t.active>0?'连接 '+t.active:'空闲');r.status.dataset.state=s.online&&t.active>0?'online':'';r.status.title='当前真实连接数';
    r.raw.hidden=true;
    r.upload.parentElement.hidden=t.accounting==='unavailable';smoothRate(r.upload,measured?t.up:null,'↑ ');smoothRate(r.download,measured?t.down:null,'↓ ');
    text(r.quota,quotaText(t));r.quota.hidden=!t.show_quota;r.meter.value=t.quota&&t.billable_used!=null?Math.min(1,t.billable_used/t.quota):0;r.meter.hidden=!t.show_quota||!t.quota||t.billable_used==null;r.meter.setAttribute('aria-label','月额度使用比例');
-   const ipLabel=t.egresses?.length?t.egresses.map(p=>[p.name,p.type==='direct'?'直连':'中转',countryName(p.ip),p.ip?.ipv4||p.ip?.ipv6||'路径待检测'].filter(Boolean).join(' · ')).join('； '):[t.category==='当前路径未知'?'路径待检测':t.category,countryName(t.ip),t.ip?.ipv4||t.ip?.ipv6].filter(Boolean).join(' · ');text(r.ip,ipLabel||'查看 IP 与流量详情');r.ip.hidden=false;
+   text(r.ip,ipLabel);r.ip.dataset.routeMode=relay?'relay':'direct';r.ip.hidden=false;
    text(r.expiry,expiryText(t));r.expiry.hidden=!expiryText(t);
    r.meter.dataset.warning=t.quota&&t.month_used/t.quota*100>=(t.alert_threshold||80)?'true':'false';
 
   }
  }
+ updateOverviewKPIs(data,available?up:null,available?down:null);
  for(const[k,v]of cards)if(!liveCards.has(k)){removeServerCard(v);v.el.remove();cards.delete(k)}
  for(const[k,v]of rows)if(!liveRows.has(k)){cancelAnimationFrame(v.upload.frame);cancelAnimationFrame(v.download.frame);Charts.remove(v.spark);v.el.remove();rows.delete(k)}
  for(const s of data){const c=cards.get(s.id);if(c?.diagnostics&&s.diagnostics){const d=s.diagnostics;const count=[...rows.values()].filter(r=>r.s.id===s.id&&!r.el.hidden).length;text(c.diagnosticText,diagnosticText(d,count))}}
@@ -104,6 +141,8 @@ function update(data){
 }
 $('#node-search').oninput=()=>update(views);
 $('#server-filter').onchange=()=>update(views);
+if($('#node-route-filter'))$('#node-route-filter').onchange=()=>update(views);
+if($('#open-globe-shortcut'))$('#open-globe-shortcut').onclick=()=>navigate('globe');
 function drawChart(canvas,data,type='area'){Charts.set(canvas,data,type)}
 function sortNodes(){
  const mode=$('#node-sort').value,items=[...rows.values()];
@@ -156,10 +195,23 @@ const navigationLife=UI.bind($('#navigation'),{trigger:$('#menu-toggle'),onClose
 function closeMenu(){navigationLife.close()}
 $('#menu-toggle').onclick=()=>{navigationLife.show();$('#menu-toggle').setAttribute('aria-expanded','true')};$('#menu-close').onclick=closeMenu;
 $('#navigation').addEventListener('keydown',e=>{if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key))return;const buttons=$$('#navigation button').filter(b=>!b.hidden);const index=buttons.indexOf(document.activeElement);e.preventDefault();buttons[e.key==='Home'?0:e.key==='End'?buttons.length-1:(index+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus()});
-async function navigate(page){if(page!=='overview'&&me?.role!=='admin')return;if(currentPage==='add-node'&&page!=='add-node')UUIDEditor.clear();if(currentPage==='add-outbound'&&page!=='add-outbound')OutboundNodes.clear();currentPage=page;closeDetails();closeMenu();$('#overview').hidden=page!=='overview';$('#admin').hidden=page==='overview';$$('[data-page]').forEach(b=>{if(b.dataset.page===page)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});$$('[data-admin-page]').forEach(el=>el.hidden=el.dataset.adminPage!==page);if(page!=='overview')try{if(page==='add-node')await UUIDEditor.load();else if(page==='add-outbound')OutboundNodes.add();else await loadAdmin()}catch(e){message(e.message)}}
+async function navigate(page){
+ if(page!=='overview'&&page!=='globe'&&me?.role!=='admin')return;
+ if(currentPage==='add-node'&&page!=='add-node')UUIDEditor.clear();
+ if(currentPage==='add-outbound'&&page!=='add-outbound')OutboundNodes.clear();
+ if(page!=='globe')GlobeView.close();
+ currentPage=page;closeDetails();closeMenu();
+ $('#overview').hidden=page!=='overview';
+ $('#globe-page').hidden=page!=='globe';
+ $('#admin').hidden=page==='overview'||page==='globe';
+ $$('[data-page]').forEach(b=>{if(b.dataset.page===page)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+ $$('[data-admin-page]').forEach(el=>el.hidden=el.dataset.adminPage!==page);
+ if(page==='globe'){try{await GlobeView.open()}catch(e){message(e.message)}return}
+ if(page!=='overview')try{if(page==='add-node')await UUIDEditor.load();else if(page==='add-outbound')OutboundNodes.add();else await loadAdmin()}catch(e){message(e.message)}
+}
 $$('[data-page]').forEach(b=>b.onclick=()=>navigate(b.dataset.page));$('#detail-admin').onclick=()=>navigate('nodes');
 
-const permissionPicker=new PermissionPicker($('#grant-groups'));let grantServers=[],grantViews=[],grants=[],serverGrants=[];async function loadAdmin(){const [users,servers,settings,audit,gs,sg]=await Promise.all(['admin/users','admin/servers','admin/settings','admin/audit','admin/grants','admin/server-grants'].map(p=>api(p)));const selectedUser=$('#grant-user').value;grants=gs;serverGrants=sg;grantServers=servers;const permissionPanel=$('#permission-panel');permissionPanel.hidden=true;document.querySelector('.admin-grid').append(permissionPanel);permissionOwner=null;$('#users').replaceChildren();$('#grant-user').replaceChildren();for(const u of users){const row=node('div','user-row'),expand=node('button','user-summary'),count=gs.filter(g=>String(g.user_id)===String(u.id)&&g.tag!=='*').length;expand.type='button';expand.append(node('strong','',u.name),node('span','pill',u.disabled?'已禁用':'正常'),node('span','muted',count+' 个节点'),UI.icon('chevron'));expand.setAttribute('aria-expanded','false');expand.onclick=()=>openPermissions(u,expand);if(u.role==='admin'){expand.disabled=true;expand.setAttribute('aria-label',u.name+' · 管理员权限由独立控制授权维护')}row.append(expand);if(u.role!=='admin'){const reset=node('button','','重置密码'),toggle=node('button','',u.disabled?'启用':'禁用'),del=node('button','','删除');reset.onclick=async()=>{const p=await UI.password('重置用户密码');if(p)await action(()=>api('admin/users','PATCH',{id:u.id,password:p}))};toggle.onclick=async()=>{if(await UI.confirm(u.disabled?'确认启用用户':'确认停用用户','停用后立即禁止此用户访问和操作；现有出站路由保持不变。','确认应用'))action(()=>api('admin/users','PATCH',{id:u.id,disabled:!u.disabled}))};del.onclick=async()=>{if(await UI.confirm('删除用户','删除用户 '+u.name+'？'))action(()=>api('admin/users','DELETE',{id:u.id}))};const tools=node('div','user-tools');tools.hidden=true;tools.append(reset,toggle,del);row.append(tools);$('#grant-user').add(new Option(u.name,u.id))}$('#users').append(row)}if(selectedUser&&[...$('#grant-user').options].some(o=>o.value===selectedUser))$('#grant-user').value=selectedUser;grantViews=await api('admin/nodes');fillGrants();$('#server-admin-list').replaceChildren();for(const s of servers){const row=node('div','row-actions');row.append(node('span','',s.id+' · '+s.name));const toggle=node('button','',s.enabled?'停用':'启用'),del=node('button','','删除');toggle.onclick=()=>action(()=>api('admin/servers','PATCH',{id:s.id,name:s.name,enabled:!s.enabled}));del.onclick=async()=>{if(await UI.confirm('删除服务器','删除服务器身份及其历史数据 '+s.id+'？'))action(()=>api('admin/servers','DELETE',{id:s.id}))};row.append(toggle,del);$('#server-admin-list').append(row)}for(const[k,v]of Object.entries(settings)){const el=$('#settings-form').elements[k];if(el.type==='checkbox')el.checked=v;else el.value=v}await loadNodeAdmin();$('#audit').replaceChildren();for(const a of audit){const tr=node('tr');[when(a.at),a.name,a.ip,a.event].forEach(v=>tr.append(node('td','',v)));$('#audit').append(tr)}}
+const permissionPicker=new PermissionPicker($('#grant-groups'));let grantServers=[],grantViews=[],grants=[],serverGrants=[];async function loadAdmin(){const [users,servers,settings,audit,gs,sg]=await Promise.all(['admin/users','admin/servers','admin/settings','admin/audit','admin/grants','admin/server-grants'].map(p=>api(p)));const selectedUser=$('#grant-user').value;grants=gs;serverGrants=sg;grantServers=servers;const permissionPanel=$('#permission-panel');permissionPanel.hidden=true;document.querySelector('.admin-grid').append(permissionPanel);permissionOwner=null;$('#users').replaceChildren();$('#grant-user').replaceChildren();for(const u of users){const row=node('div','user-row'),expand=node('button','user-summary'),count=gs.filter(g=>String(g.user_id)===String(u.id)&&g.tag!=='*').length;expand.type='button';expand.append(node('strong','',u.name),node('span','pill',u.disabled?'已禁用':'正常'),node('span','muted',count+' 个节点'),UI.icon('chevron'));expand.setAttribute('aria-expanded','false');expand.onclick=()=>openPermissions(u,expand);if(u.role==='admin'){expand.disabled=true;expand.setAttribute('aria-label',u.name+' · 管理员权限由独立控制授权维护')}row.append(expand);if(u.role!=='admin'){const reset=node('button','','重置密码'),toggle=node('button','',u.disabled?'启用':'禁用'),del=node('button','','删除');reset.onclick=async()=>{const p=await UI.password('重置用户密码');if(p)await action(()=>api('admin/users','PATCH',{id:u.id,password:p}))};toggle.onclick=async()=>{if(await UI.confirm(u.disabled?'确认启用用户':'确认停用用户','停用后立即禁止此用户访问和操作；现有出站路由保持不变。','确认应用'))action(()=>api('admin/users','PATCH',{id:u.id,disabled:!u.disabled}))};del.onclick=async()=>{if(await UI.confirm('删除用户','删除用户 '+u.name+'？'))action(()=>api('admin/users','DELETE',{id:u.id}))};const tools=node('div','user-tools');tools.hidden=true;tools.append(reset,toggle,del);row.append(tools);$('#grant-user').add(new Option(u.name,u.id))}$('#users').append(row)}if(selectedUser&&[...$('#grant-user').options].some(o=>o.value===selectedUser))$('#grant-user').value=selectedUser;grantViews=await api('admin/nodes');fillGrants();if($('#ssh-onboard-host')&&!$('#ssh-onboard-host').childElementCount)ServerManager.renderSSHForm($('#ssh-onboard-host'));ServerManager.renderServerList($('#server-admin-list'),servers);for(const[k,v]of Object.entries(settings)){const el=$('#settings-form').elements[k];if(el.type==='checkbox')el.checked=v;else el.value=v}await loadNodeAdmin();$('#audit').replaceChildren();for(const a of audit){const tr=node('tr');[when(a.at),a.name,a.ip,a.event].forEach(v=>tr.append(node('td','',v)));$('#audit').append(tr)}}
 function fillGrants(){permissionPicker.load(grantServers,grantViews,grants,serverGrants,$('#grant-user').value);loadOperations().catch(e=>message(e.message))}$('#grant-user').onchange=fillGrants;
 $('#grant-search').oninput=e=>permissionPicker.search(e.target.value);
 $('#grant-all').onchange=e=>{permissionPicker.select(e.target.checked);permissionPicker.refresh();permissionPicker.status(true)};
@@ -167,26 +219,29 @@ $('#grant-clear').onclick=()=>{permissionPicker.selected.clear();permissionPicke
 let actionBusy=false;async function action(f){if(actionBusy)return;actionBusy=true;$('#admin').setAttribute('aria-busy','true');const buttons=$$('#admin button');buttons.forEach(b=>b.disabled=true);try{await f();message('已保存');await loadAdmin()}catch(e){message(e.message)}finally{actionBusy=false;$('#admin').removeAttribute('aria-busy');buttons.forEach(b=>b.disabled=false)}}
 $('#user-form').onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));action(async()=>{await api('admin/users','POST',v);e.target.reset()})};
 $('#grants-form').onsubmit=async e=>{e.preventDefault();const save=$('#grant-save');save.disabled=true;try{if(!await UI.confirm('确认更新用户权限','权限变更立即影响访问和操作能力；现有出站路由保持不变。','确认保存'))return;await api('admin/grants','PUT',permissionPicker.payload($('#grant-user').value));message('权限已保存，现有订阅已更新');await loadAdmin();text($('#grant-status'),'权限已保存')}catch(err){message(err.message)}finally{save.disabled=false}};
-$('#server-form').onsubmit=e=>{e.preventDefault();action(async()=>{const v=await api('admin/servers','POST',Object.fromEntries(new FormData(e.target)));text($('#server-token'),'ID '+v.id+' · Token '+v.token);e.target.reset()})};
 $('#settings-form').onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));action(()=>api('admin/settings','PUT',{sample_seconds:Number(v.sample_seconds),retention_days:Number(v.retention_days),show_raw_tag:e.target.elements.show_raw_tag.checked,show_expiry:e.target.elements.show_expiry.checked,show_quota:e.target.elements.show_quota.checked,default_node_name:v.default_node_name}))};
 let resize;window.addEventListener('resize',()=>{clearTimeout(resize);resize=setTimeout(()=>{Charts.invalidate()},180)});document.addEventListener('visibilitychange',()=>{if(!document.hidden&&views.length)update(views)});connection.start();
 
 const adminRows=new Map();let adminNodeViews=[];
 async function loadNodeAdmin(){adminNodeViews=await api('admin/nodes');renderNodeAdmin(adminNodeViews)}
 function renderNodeAdmin(data){
- adminNodeViews=data;const query=$('#admin-node-search').value.trim().toLocaleLowerCase(),sort=$('#admin-node-sort').value;
+ adminNodeViews=data;const query=$('#admin-node-search').value.trim().toLocaleLowerCase(),routeFilter=$('#admin-node-route')?.value||'',sort=$('#admin-node-sort').value;
  const entries=data.flatMap(server=>(server.report?.tags||[]).map(t=>({server,t}))).filter(({t})=>t.identity==='inbound'&&!(t.type==='vless'&&!t.auth_id));
  entries.sort((a,b)=>sort==='name'?a.t.name.localeCompare(b.t.name,'zh-CN'):sort==='month'?(b.t.month_used??-1)-(a.t.month_used??-1):0);
  const live=new Set(),parent=$('#node-admin-list');let pos=0;
  for(const {server,t} of entries){
   live.add(t.id);let r=adminRows.get(t.id);
   if(!r){const el=node('article','card card--node node-admin-row'),name=node('strong','admin-node-name'),protocol=node('span','pill'),status=node('span','pill'),up=node('span','admin-node-up'),down=node('span','admin-node-down'),month=node('span','admin-node-month'),expiry=node('span','admin-node-expiry'),more=UI.button('节点操作','more');el.tabIndex=0;el.setAttribute('aria-expanded','false');el.append(name,protocol,status,up,down,month,expiry,more);el.onclick=e=>{if(!e.target.closest('button,input,select,form,.inbound-settings')){r.settings.hidden=!r.settings.hidden;r.el.setAttribute('aria-expanded',String(!r.settings.hidden));if(!r.settings.hidden&&!r.settings.childElementCount)NodeControl.mount(t.id,r.settings)}};el.onkeydown=e=>{if(e.target===el&&['Enter',' '].includes(e.key)){e.preventDefault();r.el.click()}};more.onclick=e=>{e.stopPropagation();NodeControl.show(t.id,more)};const settings=node('div','inbound-settings');settings.hidden=true;el.append(settings);r={el,name,protocol,status,up,down,month,expiry,more,settings};adminRows.set(t.id,r)}
+  const relay=isRelayNode(t),p=primaryEgress(t);
+  const routeBadge=relay?('中转 · '+(p?.name||p?.tag||'')):'直连 (direct)';
   text(r.name,t.name);r.name.title=server.name+' · '+t.name;text(r.protocol,protocolName(t.type));text(r.status,['expired','quota_exceeded','disabled'].includes(t.policy_state)?policyLabel(t.policy_state):!server.online?'监控离线':t.active==null?'连接未知':t.active?'连接 '+t.active:'空闲');
-  text(r.up,'↑ '+rate(server.online?t.up:null));text(r.down,'↓ '+rate(server.online?t.down:null));text(r.month,'本月 '+bytes(t.month_used));r.month.title=t.accounting_reason||'已观测用量';text(r.expiry,t.egress_name||t.egress||'出站待确认');r.expiry.title=expiryText(t);r.el.hidden=!!query&&!(server.name+' '+t.name).toLocaleLowerCase().includes(query);r.el.setAttribute('aria-label',t.name+' · '+protocolName(t.type));r.more.setAttribute('aria-label',t.name+' 节点操作');
+  text(r.up,'↑ '+rate(server.online?t.up:null));text(r.down,'↓ '+rate(server.online?t.down:null));text(r.month,'本月 '+bytes(t.month_used));r.month.title=t.accounting_reason||'已观测用量';text(r.expiry,routeBadge);r.expiry.title=expiryText(t);
+  const hay=[server.name,t.name,t.raw_tag,p?.name,p?.tag,routeBadge].filter(Boolean).join(' ').toLocaleLowerCase();
+  r.el.hidden=Boolean((routeFilter==='direct'&&relay)||(routeFilter==='relay'&&!relay)||(query&&!hay.includes(query)));r.el.setAttribute('aria-label',t.name+' · '+protocolName(t.type));r.more.setAttribute('aria-label',t.name+' 节点操作');
   if(parent.children[pos]!==r.el)parent.insertBefore(r.el,parent.children[pos]||null);pos++;
  }
  for(const [id,r] of adminRows)if(!live.has(id)){r.el.remove();adminRows.delete(id)}
- text($('#name-warning'),'每个 UUID 独立显示。配置操作先预览影响，再确认应用。');
+ text($('#name-warning'),'每个 UUID 严格单一出站路径（直连或单中转出站）。');
 }
 
 $('#change-password').onclick=()=>{
@@ -197,7 +252,7 @@ $('#change-password').onclick=()=>{
  f.onsubmit=async e=>{e.preventDefault();if(save.disabled)return;save.disabled=true;try{await api('password','POST',{current:old.value,password:pass.value});old.value=pass.value='';m.force();loggedOut();message('密码已更新，请重新登录')}catch(e){message(e.message)}finally{save.disabled=false}};
 };
 
-$('#admin-node-search').oninput=()=>renderNodeAdmin(adminNodeViews);$('#admin-node-sort').onchange=()=>renderNodeAdmin(adminNodeViews);
+$('#admin-node-search').oninput=()=>renderNodeAdmin(adminNodeViews);$('#admin-node-sort').onchange=()=>renderNodeAdmin(adminNodeViews);if($('#admin-node-route'))$('#admin-node-route').onchange=()=>renderNodeAdmin(adminNodeViews);
 
 let permissionOwner=null;
 function openPermissions(user,trigger){

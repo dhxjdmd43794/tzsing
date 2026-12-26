@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -23,14 +24,79 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 	if r.Method == "GET" {
 		out, status := a.hostControl(r.Context(), "outbound-catalog", map[string]string{})
 		if status == 200 {
+			healthMap, _ := a.DB.ListOutboundHealth(a.ControlServer)
+			// Map inbound display names from current views.
+			nodeNames := map[string]string{}
+			if mviews, err := a.DB.ManagementViews(u); err == nil {
+				for _, sv := range mviews {
+					if sv.Report == nil {
+						continue
+					}
+					for _, t := range sv.Report.Tags {
+						if t.Identity == "inbound" {
+							if t.RawTag != "" {
+								nodeNames[t.RawTag] = t.Name
+							}
+							if t.AuthID != "" && t.InboundTag != "" {
+								nodeNames["identity:"+t.InboundTag+":"+t.AuthID] = t.Name
+							}
+						}
+					}
+				}
+			}
 			if items, ok := out["items"].([]any); ok {
+				activeTags := map[string]bool{}
 				for _, v := range items {
 					o, ok := v.(map[string]any)
 					if !ok {
 						continue
 					}
 					tag, _ := o["tag"].(string)
+					if tag != "" {
+						activeTags[tag] = true
+					}
 					o["name"] = a.DB.OutboundDisplayName(a.ControlServer, tag)
+					if h, has := healthMap[tag]; has {
+						o["health_status"] = h.Status
+						o["latency_ms"] = h.LatencyMs
+						o["exit_ip"] = h.ExitIP
+						o["health_error"] = h.Error
+						o["checked_at"] = h.CheckedAt
+					} else if proto, _ := o["protocol"].(string); proto == "direct" {
+						o["health_status"] = "ok"
+					} else {
+						o["health_status"] = "unknown"
+					}
+					ip, _ := o["exit_ip"].(string)
+					if !isPublicIP(ip) {
+						ip, _ = o["server"].(string)
+					}
+					if isPublicIP(ip) {
+						if rec, found := a.DB.GetGeoIP(ip); found {
+							o["country"] = rec.Country
+							o["country_code"] = rec.CountryCode
+							o["city"] = rec.City
+							o["isp"] = rec.ISP
+						}
+					}
+					if rawBindings, ok := o["inbound_bindings"].([]any); ok {
+						for _, rb := range rawBindings {
+							if bm, ok := rb.(map[string]any); ok {
+								nt, _ := bm["node_tag"].(string)
+								if nm := nodeNames[nt]; nm != "" {
+									bm["display_name"] = nm
+								} else if an, _ := bm["auth_name"].(string); an != "" {
+									bm["display_name"] = an
+								}
+							}
+						}
+					}
+				}
+				// Prune orphaned outbound_health rows whose outbound was already deleted.
+				for htag := range healthMap {
+					if !activeTags[htag] {
+						_, _ = a.DB.Exec("DELETE FROM outbound_health WHERE server=? AND tag=?", a.ControlServer, htag)
+					}
 				}
 			}
 		}
@@ -42,17 +108,128 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 		return
 	}
 	var v struct {
-		EditVersion string                      `json:"edit_version"`
-		Action      string                      `json:"action"`
-		Name        string                      `json:"name"`
-		Node        control.OutboundNodeRequest `json:"node"`
-		Nonce       string                      `json:"nonce"`
+		EditVersion     string                      `json:"edit_version"`
+		Action          string                      `json:"action"`
+		Name            string                      `json:"name"`
+		DefaultProtocol string                      `json:"default_protocol,omitempty"`
+		Tags            []string                    `json:"tags,omitempty"`
+		Strategy        string                      `json:"strategy,omitempty"`
+		MigrateTo       string                      `json:"migrate_to,omitempty"`
+		Node            control.OutboundNodeRequest `json:"node"`
+		Nonce           string                      `json:"nonce"`
 	}
 	if !read(w, r, &v) {
 		return
 	}
-	if !a.rate("outbounds:"+u.Name, 30) {
+	if !a.rate("outbounds:"+u.Name, 60) {
 		fail(w, 429)
+		return
+	}
+	if v.Action == "parse-link" {
+		out, status := a.hostControl(r.Context(), "parse-link", map[string]any{
+			"link":             v.Node.Link,
+			"default_protocol": firstNonEmpty(v.DefaultProtocol, v.Node.DefaultProtocol),
+			"tag":              firstNonEmpty(v.Node.CreateTag, v.Node.Tag),
+		})
+		reply(w, status, out)
+		return
+	}
+	if v.Action == "test-inline" {
+		out, status := a.hostControl(r.Context(), "outbound-test-inline", map[string]any{
+			"outbound_node": v.Node,
+			"retry":         true,
+		})
+		if status == 200 {
+			if ip, _ := out["ip"].(string); isPublicIP(ip) {
+				if rec, ok := a.LookupGeoIP(r.Context(), ip); ok {
+					out["country"] = rec.Country
+					out["country_code"] = rec.CountryCode
+					out["city"] = rec.City
+					out["isp"] = rec.ISP
+				}
+			}
+		}
+		reply(w, status, out)
+		return
+	}
+	if v.Action == "batch-test" {
+		tags := v.Tags
+		if len(tags) == 0 {
+			if catalog, st := a.hostControl(r.Context(), "outbound-catalog", map[string]string{}); st == 200 {
+				if items, ok := catalog["items"].([]any); ok {
+					for _, x := range items {
+						if m, ok := x.(map[string]any); ok {
+							proto, _ := m["protocol"].(string)
+							tag, _ := m["tag"].(string)
+							if tag != "" && proto != "direct" {
+								tags = append(tags, tag)
+							}
+						}
+					}
+				}
+			}
+		}
+		jobID := a.startOutboundBatchTest(tags)
+		reply(w, 202, map[string]any{"job_id": jobID, "total": len(tags), "state": "running"})
+		return
+	}
+	if v.Action == "normalize-preview" {
+		out, status := a.hostControl(r.Context(), "normalize-routes-preview", map[string]any{})
+		reply(w, status, out)
+		return
+	}
+	if v.Action == "normalize-apply" {
+		out, status := a.hostControl(r.Context(), "normalize-routes-apply", map[string]any{})
+		if status == 200 {
+			_, _ = a.DB.Exec("INSERT INTO audit(at,name,ip,event) VALUES(?,?,?,?)", time.Now().Unix(), u.Name, "local", "normalize_routes")
+		}
+		reply(w, status, out)
+		return
+	}
+	if v.Action == "cascade-delete" {
+		tags := v.Tags
+		if len(tags) == 0 && v.Node.Tag != "" {
+			tags = []string{v.Node.Tag}
+		}
+		reqNode := control.OutboundNodeRequest{
+			Tags:      tags,
+			Strategy:  firstNonEmpty(v.Strategy, v.Node.Strategy, "to_direct"),
+			MigrateTo: firstNonEmpty(v.MigrateTo, v.Node.MigrateTo),
+		}
+		// Use a detached context so DB cleanup and audit always commit even if a client
+		// reconnects while sing-box reloads asynchronously.
+		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+		defer bgCancel()
+		out, status := a.hostControl(bgCtx, "outbound-cascade-apply", map[string]any{"outbound_node": reqNode})
+		if status == 200 && out["ok"] == true {
+			tx, err := a.DB.Begin()
+			if err == nil {
+				for _, t := range tags {
+					if t = strings.TrimSpace(t); t != "" {
+						_, _ = tx.Exec("DELETE FROM outbound_health WHERE server=? AND tag=?", a.ControlServer, t)
+					}
+				}
+				if dtags, ok := out["deleted_tags"].([]any); ok {
+					for _, dt := range dtags {
+						if tagStr, ok := dt.(string); ok && tagStr != "" {
+							_, _ = tx.Exec("DELETE FROM outbound_health WHERE server=? AND tag=?", a.ControlServer, tagStr)
+							_, _ = tx.Exec("DELETE FROM nodes WHERE server=? AND tag=?", a.ControlServer, tagStr)
+							_, _ = tx.Exec("DELETE FROM outbound_registry WHERE server=? AND tag=?", a.ControlServer, tagStr)
+						}
+					}
+				}
+				if rnodes, ok := out["removed_node_tags"].([]any); ok {
+					for _, rn := range rnodes {
+						if ntag, ok := rn.(string); ok && ntag != "" {
+							_, _ = tx.Exec("DELETE FROM nodes WHERE server=? AND tag=?", a.ControlServer, ntag)
+						}
+					}
+				}
+				_, _ = tx.Exec("INSERT INTO audit(at,name,ip,event) VALUES(?,?,?,?)", time.Now().Unix(), u.Name, "local", "outbound_cascade_delete:"+reqNode.Strategy)
+				_ = tx.Commit()
+			}
+		}
+		reply(w, status, out)
 		return
 	}
 	if v.Action == "rename" {
@@ -125,7 +302,33 @@ func (a *App) outboundAdmin(w http.ResponseWriter, r *http.Request, u store.User
 		}
 	}
 	if v.Action == "test" {
-		out, status := a.hostControl(r.Context(), "outbound-test", map[string]string{"outbound": v.Node.Tag})
+		out, status := a.hostControl(r.Context(), "outbound-test", map[string]any{"outbound": v.Node.Tag, "retry": true})
+		h := store.OutboundHealth{
+			Server:    a.ControlServer,
+			Tag:       v.Node.Tag,
+			CheckedAt: time.Now().Unix(),
+		}
+		if status == 200 && out["ok"] == true {
+			h.Status = "ok"
+			h.ExitIP, _ = out["ip"].(string)
+			if lm, ok := out["latency_ms"].(float64); ok {
+				h.LatencyMs = int64(lm)
+			}
+			if isPublicIP(h.ExitIP) {
+				if rec, ok := a.LookupGeoIP(r.Context(), h.ExitIP); ok {
+					out["country"] = rec.Country
+					out["country_code"] = rec.CountryCode
+					out["city"] = rec.City
+					out["isp"] = rec.ISP
+				}
+			}
+		} else {
+			h.Status = "failed"
+			if msg, ok := out["error"].(string); ok {
+				h.Error = msg
+			}
+		}
+		_ = a.DB.SaveOutboundHealth(h)
 		reply(w, status, out)
 		return
 	}
